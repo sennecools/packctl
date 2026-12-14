@@ -131,7 +131,7 @@ fn upstream_owned_runtime_rewrites_converge_and_outside_files_still_block() {
     let quests = server.root.join(QUESTS);
     std::fs::rename(
         quests.join("reward_tables/0C5D.snbt"),
-        quests.join("reward_tables/0c5d.snbt"),
+        quests.join("reward_tables/seed_bag.snbt"),
     )
     .unwrap();
     write(&quests, "chapters/a.snbt", b"A1 rewritten");
@@ -153,7 +153,7 @@ fn upstream_owned_runtime_rewrites_converge_and_outside_files_still_block() {
         "translated",
         ".packctlignore wins"
     );
-    assert!(!quests.join("reward_tables/0c5d.snbt").exists());
+    assert!(!quests.join("reward_tables/seed_bag.snbt").exists());
     assert!(!quests.join("chapters/extra.snbt").exists());
 
     // A hand-made file outside the upstream-owned tree is still refused.

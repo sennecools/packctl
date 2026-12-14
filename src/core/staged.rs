@@ -786,7 +786,7 @@ mod tests {
         let quests = fx.root.join("config/ftbquests/quests");
         std::fs::rename(
             quests.join("reward_tables/0C5D.snbt"),
-            quests.join("reward_tables/0c5d.snbt"),
+            quests.join("reward_tables/seed_bag.snbt"),
         )
         .unwrap();
         write_files(
@@ -850,7 +850,7 @@ mod tests {
             read(&fx.root, "config/ftbquests/quests/lang/en_us.snbt"),
             "translated"
         );
-        assert!(!quests.join("reward_tables/0c5d.snbt").exists());
+        assert!(!quests.join("reward_tables/seed_bag.snbt").exists());
         assert!(!quests.join("chapters/extra.snbt").exists());
         let again = updater
             .prepare_update(&VersionSelector::Latest)

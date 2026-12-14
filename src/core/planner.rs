@@ -2266,7 +2266,7 @@ mod tests {
         );
         write(
             root,
-            "config/ftbquests/quests/reward_tables/0c5d.snbt",
+            "config/ftbquests/quests/reward_tables/seed_bag.snbt",
             b"renamed",
         );
         write(
@@ -2334,7 +2334,7 @@ mod tests {
         assert_eq!(
             blocked.unmanaged_removals,
             vec![PathBuf::from(
-                "config/ftbquests/quests/reward_tables/0c5d.snbt"
+                "config/ftbquests/quests/reward_tables/seed_bag.snbt"
             )]
         );
         assert_eq!(
@@ -2350,7 +2350,7 @@ mod tests {
         assert_eq!(
             rels(&plan.removals),
             vec![PathBuf::from(
-                "config/ftbquests/quests/reward_tables/0c5d.snbt"
+                "config/ftbquests/quests/reward_tables/seed_bag.snbt"
             )],
             "the renamed copy is cleaned up; ignored and overlay files stay"
         );
