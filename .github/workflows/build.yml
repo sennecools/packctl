@@ -7,7 +7,7 @@ on:
   workflow_call:
     inputs:
       ref:
-        description: Git ref to build (default: the triggering ref)
+        description: "Git ref to build (default: the triggering ref)"
         type: string
         default: ""
       build_sha:
