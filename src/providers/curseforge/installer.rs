@@ -102,6 +102,11 @@ impl PackProvider for CurseForgeProvider {
             .download_file_to(&server_file, &version.pack.slug, &archive_path)
             .await?;
 
+        let artifact = crate::providers::PackArtifact::from_file(
+            server_file.id.to_string(),
+            sanitize(&server_file.file_name),
+            &archive_path,
+        )?;
         let server_root = staging.join("server");
         let archive = archive_path.clone();
         let root = server_root.clone();
@@ -118,6 +123,7 @@ impl PackProvider for CurseForgeProvider {
             requirements: None,
             notices: extracted.notices(),
             files: extracted.files,
+            artifact: Some(artifact),
         })
     }
 }

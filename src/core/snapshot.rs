@@ -272,6 +272,21 @@ pub fn list_snapshots(server_root: &Path) -> Result<Vec<Snapshot>> {
     Ok(snapshots)
 }
 
+/// Removes the oldest snapshots so that at most `keep` (at least one)
+/// remain, and returns the removed directories, oldest last.
+///
+/// Snapshots are ordered as [`list_snapshots`] orders them, so the newest
+/// `keep` rollback points always survive.
+pub fn prune_snapshots(server_root: &Path, keep: usize) -> Result<Vec<PathBuf>> {
+    let snapshots = list_snapshots(server_root)?;
+    let mut removed = Vec::new();
+    for snapshot in snapshots.iter().skip(keep.max(1)) {
+        crate::fs::copy::remove_tree(&snapshot.dir)?;
+        removed.push(snapshot.dir.clone());
+    }
+    Ok(removed)
+}
+
 /// The snapshot `packctl rollback` restores, from a newest-first list.
 ///
 /// This is the newest snapshot, so rollback undoes the last packctl change:
@@ -757,5 +772,43 @@ mod tests {
             std::fs::read(outside.join("new.jar")).unwrap(),
             b"must remain"
         );
+    }
+
+    #[test]
+    fn prune_keeps_the_newest_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        let mut made = Vec::new();
+        for _ in 0..4 {
+            let file = root.join("a.txt");
+            made.push(create_snapshot(root, &[file.as_path()], &["a.txt"]).unwrap());
+        }
+        assert!(prune_snapshots(root, 10).unwrap().is_empty());
+        let removed = prune_snapshots(root, 2).unwrap();
+        assert_eq!(removed.len(), 2);
+        let left: Vec<PathBuf> = list_snapshots(root)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.dir)
+            .collect();
+        let newest: Vec<PathBuf> = list_snapshots_sorted(&made).into_iter().take(2).collect();
+        assert_eq!(left, newest);
+        assert_eq!(
+            prune_snapshots(root, 0).unwrap().len(),
+            1,
+            "at least one is kept"
+        );
+        assert_eq!(list_snapshots(root).unwrap().len(), 1);
+    }
+
+    fn list_snapshots_sorted(made: &[Snapshot]) -> Vec<PathBuf> {
+        let mut sorted = made.to_vec();
+        sorted.sort_by(|a, b| {
+            b.created
+                .cmp(&a.created)
+                .then_with(|| b.dir.file_name().cmp(&a.dir.file_name()))
+        });
+        sorted.into_iter().map(|s| s.dir).collect()
     }
 }

@@ -290,6 +290,7 @@ mod tests {
                 command: None,
             },
             secrets: crate::config::profile::SecretsSection::default(),
+            update: crate::config::profile::UpdatePolicy::default(),
         }
     }
 
@@ -435,6 +436,7 @@ mod tests {
             }],
             requirements: None,
             notices: Vec::new(),
+            artifact: None,
         };
 
         let profile = profile(&root, &overlay);

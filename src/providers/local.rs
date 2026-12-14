@@ -23,8 +23,8 @@ use crate::providers::modrinth::provider::{
     DEFAULT_DOWNLOAD_CONCURRENCY, MrpackContext, build_from_mrpack,
 };
 use crate::providers::{
-    PackProvider, PackRef, PackVersion, PreparedPack, ResolvedPackVersion, VersionSelector,
-    resolve_version_from_list,
+    PackArtifact, PackProvider, PackRef, PackVersion, PreparedPack, ResolvedPackVersion,
+    VersionSelector, resolve_version_from_list,
 };
 
 /// Local archive-backed pack provider.
@@ -217,11 +217,18 @@ impl PackProvider for LocalArchiveProvider {
         let archives = self.archive_paths()?;
         let archive = self.archive_for(&archives, &version.version)?;
 
+        let artifact = PackArtifact::from_file(
+            version.version.id.clone(),
+            version.version.id.clone(),
+            &archive,
+        )?;
         let server_root = staging.join("server");
         if is_mrpack(&archive) {
-            return self
+            let mut prepared = self
                 .prepare_mrpack(&archive, &server_root, &version.version)
-                .await;
+                .await?;
+            prepared.artifact = Some(artifact);
+            return Ok(prepared);
         }
         let archive_copy = archive.clone();
         let root = server_root.clone();
@@ -239,6 +246,7 @@ impl PackProvider for LocalArchiveProvider {
             requirements: None,
             notices: extracted.notices(),
             files: extracted.files,
+            artifact: Some(artifact),
         })
     }
 
@@ -391,6 +399,7 @@ impl LocalArchiveProvider {
             files: outcome.files,
             requirements: Some(outcome.requirements),
             notices: outcome.notices,
+            artifact: None,
         })
     }
 }

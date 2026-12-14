@@ -146,6 +146,16 @@ pub struct SecretsSection {
     pub api_key: Option<String>,
 }
 
+/// How updates treat snapshots and version patches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdatePolicy {
+    /// Keep at most this many snapshots; older ones are pruned after a
+    /// successful update. `None` keeps every snapshot.
+    pub max_snapshots: Option<usize>,
+    /// `[[version_patches]]`, in profile order.
+    pub version_patches: Vec<crate::core::patches::VersionPatch>,
+}
+
 /// A fully resolved server profile.
 #[derive(Debug, Clone)]
 pub struct ServerProfile {
@@ -155,6 +165,7 @@ pub struct ServerProfile {
     pub overlay: OverlaySection,
     pub controller: ControllerSection,
     pub secrets: SecretsSection,
+    pub update: UpdatePolicy,
 }
 
 impl ServerProfile {
@@ -260,6 +271,40 @@ struct RawProfile {
     controller: RawController,
     #[serde(default)]
     secrets: SecretsSection,
+    #[serde(default)]
+    max_snapshots: Option<i64>,
+    #[serde(default)]
+    version_patches: Vec<RawVersionPatch>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVersionPatch {
+    path: String,
+    pattern: String,
+    replacement: String,
+}
+
+/// Tables a misplaced top-level key would silently land in.
+const PROFILE_TABLES: &[&str] = &["server", "pack", "overlay", "controller", "secrets"];
+
+/// Parses profile TOML, refusing a `max_snapshots` written below a table
+/// header (TOML would put it inside that table, where it does nothing).
+fn parse_raw_profile(content: &str) -> Result<RawProfile> {
+    let value: toml::Table =
+        toml::from_str(content).map_err(|err| PackError::Parse(err.to_string()))?;
+    for table in PROFILE_TABLES {
+        if value
+            .get(*table)
+            .and_then(toml::Value::as_table)
+            .is_some_and(|t| t.contains_key("max_snapshots"))
+        {
+            return Err(PackError::Config(format!(
+                "'max_snapshots' is inside [{table}]; move it above the first [section] of the profile"
+            )));
+        }
+    }
+    toml::from_str(content).map_err(|err| PackError::Parse(err.to_string()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,8 +402,7 @@ pub fn load_profile(name: &str) -> Result<ServerProfile> {
         Err(err) => return Err(PackError::io(format!("read profile '{name}'"), err)),
     };
 
-    let raw: RawProfile =
-        toml::from_str(&content).map_err(|err| PackError::Parse(err.to_string()))?;
+    let raw = parse_raw_profile(&content)?;
 
     raw.into_profile(name, &dir)
 }
@@ -534,8 +578,7 @@ pub fn load_local_profile(dir: &Path) -> Result<Option<ServerProfile>> {
     }
     let content = fs::read_to_string(&path)
         .map_err(|err| PackError::io(format!("read '{}'", path.display()), err))?;
-    let raw: RawProfile =
-        toml::from_str(&content).map_err(|err| PackError::Parse(err.to_string()))?;
+    let raw = parse_raw_profile(&content)?;
     let fallback_name = dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -595,6 +638,26 @@ impl RawProfile {
             path: resolve_against_config(config_dir, &self.overlay.path)?,
         };
         let controller = self.controller.into_section()?;
+        let max_snapshots = match self.max_snapshots {
+            None => None,
+            Some(n) if n >= 1 => {
+                Some(usize::try_from(n).map_err(|_| {
+                    PackError::Config(format!("'max_snapshots' = {n} is too large"))
+                })?)
+            }
+            Some(n) => {
+                return Err(PackError::Config(format!(
+                    "'max_snapshots' must be at least 1 (the newest snapshot is the rollback point), got {n}"
+                )));
+            }
+        };
+        let version_patches = self
+            .version_patches
+            .iter()
+            .map(|raw| {
+                crate::core::patches::VersionPatch::new(&raw.path, &raw.pattern, &raw.replacement)
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         Ok(ServerProfile {
             name,
@@ -603,6 +666,10 @@ impl RawProfile {
             overlay,
             controller,
             secrets: self.secrets,
+            update: UpdatePolicy {
+                max_snapshots,
+                version_patches,
+            },
         })
     }
 }
@@ -1270,6 +1337,68 @@ instance = "x"
             let loaded = load_local_profile(dir.path()).unwrap().unwrap();
             assert_eq!(loaded.pack.project_id.as_deref(), Some(id));
         }
+    }
+
+    /// Loads a local profile whose text is `head` (top-level keys), the
+    /// usual sections, then `tail`.
+    fn load_local_text(head: &str, tail: &str) -> Result<ServerProfile> {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "{head}\nname = \"t\"\n[server]\nroot = \".\"\n[pack]\nprovider = \"local\"\n[overlay]\npath = \"overlay\"\n[controller]\ntype = \"amp\"\ninstance = \"X\"\n{tail}"
+        );
+        fs::write(dir.path().join(LOCAL_PROFILE), text).unwrap();
+        load_local_profile(dir.path()).map(|p| p.unwrap())
+    }
+
+    #[test]
+    fn max_snapshots_and_version_patches_load() {
+        let profile = load_local_text(
+            "max_snapshots = 5",
+            "[[version_patches]]\npath = \"config/MiniMOTD/main.conf\"\npattern = 'ATM10 v[0-9.]+'\nreplacement = \"ATM10 v{version}\"\n\n[[version_patches]]\npath = \"config/b.txt\"\npattern = \"x=\\\\d+\"\nreplacement = \"x={version_id}\"\n",
+        )
+        .unwrap();
+        assert_eq!(profile.update.max_snapshots, Some(5));
+        assert_eq!(profile.update.version_patches.len(), 2);
+        assert_eq!(
+            profile.update.version_patches[0].path,
+            PathBuf::from("config/MiniMOTD/main.conf")
+        );
+        assert_eq!(profile.update.version_patches[1].pattern.as_str(), "x=\\d+");
+
+        let plain = load_local_text("", "").unwrap();
+        assert_eq!(plain.update, UpdatePolicy::default());
+    }
+
+    #[test]
+    fn bad_update_settings_are_rejected_at_load() {
+        let error = |head: &str, tail: &str| load_local_text(head, tail).unwrap_err().to_string();
+        assert!(error("max_snapshots = 0", "").contains("at least 1"));
+        assert!(error("max_snapshots = -3", "").contains("at least 1"));
+        assert!(
+            error("", "max_snapshots = 3\n").contains("move it above the first [section]"),
+            "a key after [controller] lands in that table"
+        );
+        let patch = |pattern: &str| {
+            format!(
+                "[[version_patches]]\npath = \"config/a.conf\"\npattern = '{pattern}'\nreplacement = \"v{{version}}\"\n"
+            )
+        };
+        assert!(error("", &patch("v[0-9")).contains("invalid pattern"));
+        assert!(error("", &patch("[0-9]*")).contains("empty string"));
+        assert!(
+            error(
+                "",
+                "[[version_patches]]\npath = \"../x\"\npattern = 'a'\nreplacement = \"b\"\n"
+            )
+            .contains("not allowed")
+        );
+        assert!(
+            error(
+                "",
+                "[[version_patches]]\npath = \"a\"\npattern = 'a'\nreplacement = \"b\"\nextra = 1\n"
+            )
+            .contains("extra")
+        );
     }
 
     #[test]

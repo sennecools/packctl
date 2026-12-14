@@ -954,6 +954,7 @@ mod tests {
                 command: None,
             },
             secrets: SecretsSection::default(),
+            update: crate::config::profile::UpdatePolicy::default(),
         };
 
         // No key anywhere: the community proxy, no key header.

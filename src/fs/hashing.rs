@@ -33,6 +33,28 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(to_hex(&hasher.finalize()))
 }
 
+/// Lowercase hex-encoded SHA-1 and SHA-256 digests of the file at `path`,
+/// read once.
+pub fn sha1_sha256_file(path: &Path) -> Result<(String, String)> {
+    use sha1::Sha1;
+    let mut file = File::open(path)
+        .map_err(|e| PackError::io(format!("open '{}' for hashing", path.display()), e))?;
+    let mut sha1 = Sha1::new();
+    let mut sha256 = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let bytes_read = file
+            .read(&mut buffer)
+            .map_err(|e| PackError::io(format!("read '{}' while hashing", path.display()), e))?;
+        if bytes_read == 0 {
+            break;
+        }
+        sha1.update(&buffer[..bytes_read]);
+        sha256.update(&buffer[..bytes_read]);
+    }
+    Ok((to_hex(&sha1.finalize()), to_hex(&sha256.finalize())))
+}
+
 /// Hashes many files using at most `concurrency` worker threads.
 ///
 /// Input order is preserved in the returned vector. A `concurrency` of zero

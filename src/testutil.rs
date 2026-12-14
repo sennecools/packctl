@@ -84,6 +84,7 @@ pub(crate) fn test_profile(root: &Path, overlay: &Path) -> crate::config::profil
             }),
         },
         secrets: SecretsSection::default(),
+        update: crate::config::profile::UpdatePolicy::default(),
     }
 }
 
@@ -305,8 +306,12 @@ impl PackProvider for FakeProvider {
     async fn prepare(&self, version: &ResolvedPackVersion, staging: &Path) -> Result<PreparedPack> {
         let root = staging.join("server");
         std::fs::create_dir_all(&root).unwrap();
+        let archive = staging.join("fake-pack.zip");
+        let mut archive_bytes = Vec::new();
         let mut files = Vec::new();
         for (rel, data) in self.files_of(&version.version.id)? {
+            archive_bytes.extend_from_slice(rel.as_bytes());
+            archive_bytes.extend_from_slice(data);
             let path = root.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, data).unwrap();
@@ -323,6 +328,14 @@ impl PackProvider for FakeProvider {
             files,
             requirements: None,
             notices: Vec::new(),
+            artifact: {
+                std::fs::write(&archive, &archive_bytes).unwrap();
+                Some(crate::providers::PackArtifact::from_file(
+                    format!("file-{}", version.version.id),
+                    "fake-pack.zip",
+                    &archive,
+                )?)
+            },
         })
     }
 

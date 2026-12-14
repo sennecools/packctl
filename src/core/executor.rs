@@ -241,6 +241,8 @@ mod tests {
             unmanaged_removals: Vec::new(),
             unmanaged_overwrites: Vec::new(),
             requirements: None,
+            preserved: Vec::new(),
+            version_patches: Vec::new(),
         }
     }
 

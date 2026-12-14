@@ -333,8 +333,35 @@ packctl plan                       # latest version
 packctl plan --to 8.2              # a version by number, name or id
 packctl plan -v --to 8.2           # every file
 packctl plan --json                # machine-readable (no server checks)
+packctl plan --json --stage-only   # also keep the prepared pack for --apply-staged
 packctl plan atm10 "All the Mods 10-8.2"   # global profile + positional version
 ```
+
+`--json` prints one object, `schema_version` 1:
+
+| Field | Meaning |
+| --- | --- |
+| `profile`, `plan_digest` | The profile, and a SHA-256 over everything the plan depends on (see below). |
+| `current_version`, `current_version_id`, `target_version`, `target_version_id` | Recorded and target versions. |
+| `artifact_id`, `artifact_sha1`, `artifact_sha256` | The archive the target was built from (CurseForge server-pack file id, Modrinth version id, or the local file name) and its hashes. |
+| `minecraft` | The Minecraft version the target needs, when the provider says. |
+| `old_loader`, `new_loader`, `loader_changed` | `{kind, version, source}` of the loader the server runs and the one the target needs, and whether they differ. |
+| `added`, `updated` | `{path, sha256}` of each pack file written. |
+| `removed` | `{path, unmanaged}`; `unmanaged` files need `--force-sync`. |
+| `overlay` | `{path, status, pending, live_drift}` of each overlay file. |
+| `preserved` | `{path, reason}`: `ignored`, `persistent` or `overlay_ignored` paths the update leaves alone. |
+| `version_patches` | `{path, base, outcome, matches, base_sha256, sha256}` per patched file (`base`: `pack`, `live`, `overlay`, `missing`; `outcome`: `patch`, `up_to_date`, `no_match`, `skipped`). |
+| `warnings` | The plan's notices. |
+| `blocked_reasons` | `{code, message}`: `force_sync_required`, `first_update_unmanaged`, `loader_upgrade_required`. |
+| `first_update_risk`, `up_to_date`, `staged` | The first-update risk or `null`; true when applying changes nothing; true with `--stage-only`. |
+
+The loader the server runs is read from AMP's `MinecraftModule.kvp` next to the server root, else the version
+`run.sh`/`run.bat` launches, else the `libraries/` folders. The target's comes from the pack manifest, then the server
+pack's `variables.txt`, `server-setup-config.yaml` and start scripts, its installer jar, then its `libraries/`.
+
+`--stage-only` keeps the prepared pack under `.packctl/staged/<plan_digest>/` (only the newest stage is kept) and
+changes nothing on the server. `plan_digest` covers the target and its artifact, every staged file, the overlay,
+`.packctlignore`, `state.json`, the version patches and the live content of every path the plan touches.
 
 Version matching, in order: exact id, exact name (case-insensitive), exact
 version number, then a unique partial match (a leading `v` is ignored). An
@@ -354,6 +381,7 @@ Options:
       --to <VERSION>  Target version: an id, a name, or a unique part of a name such as 1.2.0 (defaults to the latest)
   -v, --verbose       Print the full file-level plan
   -j, --json          Print the plan as JSON (skips the server checks)
+      --stage-only    Keep the prepared pack under .packctl/staged/ for 'packctl update --apply-staged <digest>' (the live server is not touched)
   -h, --help          Print help
 ```
 
@@ -369,7 +397,17 @@ packctl update                      # pick a version from a menu, confirm
 packctl update --to 8.2             # a specific version, confirm
 packctl update -n                   # latest, no prompts (cron, CI)
 packctl update -n --force-sync      # first update of a server you chose not to adopt
+packctl update --apply-staged <plan_digest>             # apply a reviewed, staged plan
+packctl update --apply-staged <plan_digest> --no-lifecycle --json   # server stopped by someone else
 ```
+
+`--apply-staged <plan_digest>` applies the plan `plan --stage-only` kept, without prompting and without downloading.
+It re-hashes the staged files and plans again against the live server; when the digest differs (a live file, the
+overlay, `.packctlignore`, `state.json` or the profile changed) it changes nothing and exits 4. A plan with
+`blocked_reasons` exits 5 unless `--force-sync` (for `force_sync_required` and `first_update_unmanaged`) or
+`--allow-loader-change` (for `loader_upgrade_required`) is given. With `--no-lifecycle` the server must already be
+stopped, and packctl neither stops nor starts it. After a committed update, snapshots beyond `max_snapshots` are
+pruned. Exit codes: 0 done, 1 failure, 2 bad input or refusal, 3 validation failed, 4 drift, 5 blocked.
 
 Without a terminal, `update` refuses to run unless `-n` is given. It refuses a
 plan that deletes or overwrites files packctl never installed, or writes an
@@ -391,11 +429,15 @@ Arguments:
   [VERSION]  Target version name or id (prefer --to when using a local .packctl.toml)
 
 Options:
-      --to <VERSION>     Target version: an id, a name, or a unique part of a name such as 1.2.0 (defaults to interactive selection)
-  -n, --non-interactive  Do not prompt; fail if confirmation would be required
-  -v, --verbose          Print the full file-level plan before applying
-      --force-sync       Apply the plan even when it deletes or overwrites files packctl never installed, or writes overlay files over live files that changed outside packctl
-  -h, --help             Print help
+      --to <VERSION>           Target version: an id, a name, or a unique part of a name such as 1.2.0 (defaults to interactive selection)
+  -n, --non-interactive        Do not prompt; fail if confirmation would be required
+  -v, --verbose                Print the full file-level plan before applying
+      --force-sync             Apply the plan even when it deletes or overwrites files packctl never installed, or writes overlay files over live files that changed outside packctl
+      --apply-staged <DIGEST>  Apply the plan 'packctl plan --stage-only' kept under this digest, without prompting; refused when the server changed since
+      --allow-loader-change    With --apply-staged: apply even when the target needs another or a newer mod loader than the server runs
+      --no-lifecycle           With --apply-staged: the server is already stopped and something else starts it again; packctl neither stops nor starts it
+  -j, --json                   With --apply-staged: print the result as JSON
+  -h, --help                   Print help
 ```
 
 ## rollback

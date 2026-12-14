@@ -252,6 +252,11 @@ pub enum Command {
         /// Print the plan as JSON (skips the server checks)
         #[arg(long, short = 'j')]
         json: bool,
+        /// Keep the prepared pack under .packctl/staged/ for
+        /// 'packctl update --apply-staged <digest>' (the live server is not
+        /// touched)
+        #[arg(long)]
+        stage_only: bool,
     },
     /// Apply an update
     Update {
@@ -274,6 +279,21 @@ pub enum Command {
         /// changed outside packctl
         #[arg(long)]
         force_sync: bool,
+        /// Apply the plan 'packctl plan --stage-only' kept under this digest,
+        /// without prompting; refused when the server changed since
+        #[arg(long, value_name = "DIGEST", conflicts_with_all = ["version", "to"])]
+        apply_staged: Option<String>,
+        /// With --apply-staged: apply even when the target needs another or
+        /// a newer mod loader than the server runs
+        #[arg(long, requires = "apply_staged")]
+        allow_loader_change: bool,
+        /// With --apply-staged: the server is already stopped and something
+        /// else starts it again; packctl neither stops nor starts it
+        #[arg(long, requires = "apply_staged")]
+        no_lifecycle: bool,
+        /// With --apply-staged: print the result as JSON
+        #[arg(long, short = 'j', requires = "apply_staged")]
+        json: bool,
     },
     /// Roll back to the previous successful version
     Rollback {
@@ -401,7 +421,19 @@ pub async fn run() -> Result<()> {
             to,
             verbose,
             json,
-        } => plan::run(server.as_deref(), to.or(version).as_deref(), verbose, json).await,
+            stage_only,
+        } => {
+            plan::run(
+                server.as_deref(),
+                to.or(version).as_deref(),
+                plan::PlanFlags {
+                    verbose,
+                    json,
+                    stage_only,
+                },
+            )
+            .await
+        }
         Command::Update {
             server,
             version,
@@ -409,18 +441,38 @@ pub async fn run() -> Result<()> {
             non_interactive,
             verbose,
             force_sync,
-        } => {
-            update::run(
-                server.as_deref(),
-                to.or(version).as_deref(),
-                update::UpdateFlags {
-                    non_interactive,
-                    verbose,
-                    force_sync,
-                },
-            )
-            .await
-        }
+            apply_staged,
+            allow_loader_change,
+            no_lifecycle,
+            json,
+        } => match apply_staged {
+            Some(digest) => {
+                update::run_staged(
+                    server.as_deref(),
+                    &digest,
+                    update::StagedFlags {
+                        verbose,
+                        force_sync,
+                        allow_loader_change,
+                        no_lifecycle,
+                        json,
+                    },
+                )
+                .await
+            }
+            None => {
+                update::run(
+                    server.as_deref(),
+                    to.or(version).as_deref(),
+                    update::UpdateFlags {
+                        non_interactive,
+                        verbose,
+                        force_sync,
+                    },
+                )
+                .await
+            }
+        },
         Command::Rollback { server } => rollback::run(server.as_deref()).await,
         Command::Doctor { server } => doctor::run(server.as_deref()).await,
         Command::Validate { server } => validate::run(server.as_deref()).await,
@@ -472,6 +524,7 @@ mod tests {
             non_interactive,
             verbose,
             force_sync,
+            ..
         } = parse(&["packctl", "update", "atm10", "1.2.3", "-n", "-v"])
         else {
             panic!("expected the update command");
@@ -493,6 +546,8 @@ mod tests {
             non_interactive,
             verbose,
             force_sync,
+            apply_staged,
+            ..
         } = parse(&["packctl", "update"])
         else {
             panic!("expected the update command");
@@ -503,6 +558,61 @@ mod tests {
         assert!(!non_interactive);
         assert!(!verbose);
         assert!(!force_sync);
+        assert_eq!(apply_staged, None);
+    }
+
+    #[test]
+    fn update_apply_staged_parses_its_switches() {
+        let digest = "a".repeat(64);
+        let Command::Update {
+            apply_staged,
+            allow_loader_change,
+            no_lifecycle,
+            json,
+            force_sync,
+            ..
+        } = parse(&[
+            "packctl",
+            "update",
+            "atm10",
+            "--apply-staged",
+            &digest,
+            "--allow-loader-change",
+            "--no-lifecycle",
+            "--json",
+            "--force-sync",
+        ])
+        else {
+            panic!("expected the update command");
+        };
+        assert_eq!(apply_staged.as_deref(), Some(digest.as_str()));
+        assert!(allow_loader_change && no_lifecycle && json && force_sync);
+    }
+
+    #[test]
+    fn staged_only_switches_need_apply_staged() {
+        for flag in ["--no-lifecycle", "--allow-loader-change", "--json"] {
+            assert_eq!(
+                parse_error(&["packctl", "update", flag]),
+                ErrorKind::MissingRequiredArgument,
+                "{flag}"
+            );
+        }
+        assert_eq!(
+            parse_error(&["packctl", "update", "--apply-staged", "abc", "--to", "1.0"]),
+            ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[test]
+    fn plan_accepts_stage_only() {
+        let Command::Plan {
+            stage_only, json, ..
+        } = parse(&["packctl", "plan", "--json", "--stage-only"])
+        else {
+            panic!("expected the plan command");
+        };
+        assert!(stage_only && json);
     }
 
     #[test]
@@ -537,6 +647,7 @@ mod tests {
             to,
             verbose,
             json,
+            stage_only,
         } = parse(&["packctl", "plan", "atm10", "--verbose"])
         else {
             panic!("expected the plan command");
@@ -546,6 +657,7 @@ mod tests {
         assert_eq!(to, None);
         assert!(verbose);
         assert!(!json);
+        assert!(!stage_only);
     }
 
     #[test]

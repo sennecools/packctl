@@ -308,6 +308,7 @@ mod tests {
                 command: None,
             },
             secrets: SecretsSection::default(),
+            update: crate::config::profile::UpdatePolicy::default(),
         }
     }
 

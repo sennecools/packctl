@@ -8,7 +8,7 @@ use super::validate::{error_count, issue_summary, provider_issue};
 use std::path::Path;
 
 use crate::config::profile::{ProviderKind, ServerProfile};
-use crate::core::loader::detect_installed_loader;
+use crate::core::loader::detect_live_loader;
 use crate::core::overlay::OverlayEngine;
 use crate::core::validation::{Severity, ValidationIssue, has_errors, validate};
 use crate::error::{PackError, Result};
@@ -81,8 +81,8 @@ async fn check_curseforge_endpoint(profile: &ServerProfile) -> Option<Validation
 /// packctl does not install loaders, so admins check this against what the
 /// pack requires.
 fn detected_loader_line(server_root: &Path) -> String {
-    match detect_installed_loader(server_root) {
-        Some(detected) => format!("Detected loader: {}", detected.describe()),
+    match detect_live_loader(server_root) {
+        Some(detected) => format!("Detected loader: {}", detected.detected().describe()),
         None => "Detected loader: none".to_string(),
     }
 }
@@ -153,6 +153,7 @@ mod tests {
                 command: None,
             },
             secrets: SecretsSection::default(),
+            update: crate::config::profile::UpdatePolicy::default(),
         }
     }
 

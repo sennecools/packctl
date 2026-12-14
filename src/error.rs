@@ -50,6 +50,14 @@ pub enum PackError {
     #[error("state error: {0}")]
     State(String),
 
+    /// The live server or the staged pack no longer matches a staged plan.
+    #[error("{0}")]
+    Drift(String),
+
+    /// A staged plan cannot be applied unattended (see its blocked reasons).
+    #[error("{0}")]
+    Blocked(String),
+
     #[error("{0}")]
     Other(String),
 }
@@ -70,11 +78,14 @@ impl PackError {
     ///
     /// Configuration and parse errors (bad input, bad profile) exit with 2,
     /// validation failures (the server or plan did not pass checks) with 3,
-    /// and every other failure with 1.
+    /// a staged plan that drifted from the live server with 4, a staged plan
+    /// that is blocked with 5, and every other failure with 1.
     pub fn exit_code(&self) -> u8 {
         match self {
             PackError::Config(_) | PackError::Parse(_) => 2,
             PackError::Validation(_) => 3,
+            PackError::Drift(_) => 4,
+            PackError::Blocked(_) => 5,
             _ => 1,
         }
     }
@@ -92,6 +103,8 @@ mod tests {
             PackError::Validation("1 error(s) found".into()).exit_code(),
             3
         );
+        assert_eq!(PackError::Drift("x".into()).exit_code(), 4);
+        assert_eq!(PackError::Blocked("x".into()).exit_code(), 5);
         assert_eq!(PackError::NotFound("x".into()).exit_code(), 1);
         assert_eq!(PackError::Provider("x".into()).exit_code(), 1);
         assert_eq!(PackError::Other("x".into()).exit_code(), 1);

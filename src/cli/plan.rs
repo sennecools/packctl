@@ -6,33 +6,56 @@ use crate::cli::adopt::adopt_command;
 use crate::cli::create::shell_quote;
 use crate::config::profile::ServerProfile;
 use crate::core::planner::{OverlayChangeStatus, PlanNotice, UpdatePlan};
+use crate::core::report::{PlanReport, build_report};
+use crate::core::staged::stage_update;
 use crate::core::updater::{FirstUpdateRisk, PreparedUpdate, Updater};
 use crate::core::validation::{Severity, validate};
 use crate::error::Result;
 use crate::providers::VersionSelector;
 
+/// Command-line switches for `packctl plan`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlanFlags {
+    /// Print the full file-level plan.
+    pub verbose: bool,
+    /// Print the plan report as JSON.
+    pub json: bool,
+    /// Keep the prepared pack for `update --apply-staged`.
+    pub stage_only: bool,
+}
+
 /// Prepares an update and renders the plan without mutating the server.
-pub async fn run(
-    server: Option<&str>,
-    version: Option<&str>,
-    verbose: bool,
-    json: bool,
-) -> Result<()> {
+pub async fn run(server: Option<&str>, version: Option<&str>, flags: PlanFlags) -> Result<()> {
     let profile = crate::config::profile::resolve_profile(server)?;
     let updater = Updater::from_profile(&profile)?;
 
     let selector = version
         .map(|v| VersionSelector::Query(v.to_string()))
         .unwrap_or(VersionSelector::Latest);
-    let prepared = updater.prepare_update(&selector).await?;
 
-    if json {
-        let text = plan_json(&profile.name, &prepared.plan, prepared.first_update_risk())?;
-        outln!("{text}");
+    if flags.stage_only {
+        let (prepared, report, dir) = stage_update(&updater, &selector).await?;
+        if flags.json {
+            outln!("{}", report_json(&report)?);
+            return Ok(());
+        }
+        out!(
+            "{}",
+            render_plan(&profile, &prepared, server, flags.verbose)
+        );
+        out!("{}", staged_block(&report, &dir, server));
         return Ok(());
     }
 
-    let summary = render_plan(&profile, &prepared, server, verbose);
+    let prepared = updater.prepare_update(&selector).await?;
+
+    if flags.json {
+        let report = build_report(&profile, &prepared, false)?;
+        outln!("{}", report_json(&report)?);
+        return Ok(());
+    }
+
+    let summary = render_plan(&profile, &prepared, server, flags.verbose);
     out!("{summary}");
     if prepared.plan.is_empty() {
         return Ok(());
@@ -42,26 +65,29 @@ pub async fn run(
     Ok(())
 }
 
-/// The `plan --json` document: the profile name, the full plan, and the
-/// first-update risk (`null` when the server is managed or nothing is at
-/// risk).
-fn plan_json(
-    profile: &str,
-    plan: &UpdatePlan,
-    first_update_risk: Option<FirstUpdateRisk>,
-) -> Result<String> {
-    #[derive(serde::Serialize)]
-    struct PlanJson<'a> {
-        profile: &'a str,
-        plan: &'a UpdatePlan,
-        first_update_risk: Option<FirstUpdateRisk>,
+/// The `plan --json` document (see [`crate::core::report`]).
+fn report_json(report: &PlanReport) -> Result<String> {
+    serde_json::to_string_pretty(report)
+        .map_err(|err| crate::error::PackError::Parse(format!("failed to serialize plan: {err}")))
+}
+
+/// Where a kept stage is and how to apply it.
+fn staged_block(report: &PlanReport, dir: &Path, server: Option<&str>) -> String {
+    let server = server
+        .map(|name| format!("{} ", shell_quote(name)))
+        .unwrap_or_default();
+    let mut lines = vec![
+        format!("Staged plan {}", report.plan_digest),
+        format!("  {}", dir.display()),
+    ];
+    for reason in &report.blocked_reasons {
+        lines.push(format!("  ⚠ blocked ({}): {}", reason.code, reason.message));
     }
-    serde_json::to_string_pretty(&PlanJson {
-        profile,
-        plan,
-        first_update_risk,
-    })
-    .map_err(|err| crate::error::PackError::Parse(format!("failed to serialize plan: {err}")))
+    lines.push(format!(
+        "Apply it with: packctl {server}update --apply-staged {}",
+        report.plan_digest
+    ));
+    lines.join("\n") + "\n"
 }
 
 /// Shared renderer for the update preview, used by both `packctl plan` and
@@ -238,6 +264,13 @@ fn plan_summary(
         lines.push(String::new());
     }
 
+    let patched = plan.pending_patch_count();
+    if patched > 0 {
+        lines.push("Version patches".to_string());
+        lines.push(format!("  ~ {}", count(patched, "file", "files")));
+        lines.push(String::new());
+    }
+
     if !plan.unmanaged_removals.is_empty() {
         lines.push(format!(
             "⚠ {} packctl never installed would be deleted",
@@ -314,6 +347,11 @@ fn plan_summary(
             lines.push(format!("  - {}", change.rel_path.display()));
         }
         lines.extend(overlay_file_lines(plan));
+        for patch in &plan.version_patches {
+            if patch.outcome == crate::core::patches::PatchOutcome::Patch {
+                lines.push(format!("  ~ {} (version patch)", patch.path.display()));
+            }
+        }
         lines.push(String::new());
     }
 
@@ -399,6 +437,7 @@ mod tests {
                 command: None,
             },
             secrets: SecretsSection::default(),
+            update: crate::config::profile::UpdatePolicy::default(),
         }
     }
 
@@ -451,6 +490,8 @@ mod tests {
             unmanaged_removals: Vec::new(),
             unmanaged_overwrites: Vec::new(),
             requirements: None,
+            preserved: Vec::new(),
+            version_patches: Vec::new(),
         }
     }
 
@@ -594,13 +635,6 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("--force-sync"), "{summary}");
-
-        let json = plan_json("ATM10", &plan, None).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            value["plan"]["unmanaged_overwrites"],
-            serde_json::json!(["mods/changed.jar"])
-        );
     }
 
     #[test]
@@ -809,31 +843,27 @@ mod tests {
         assert!(!summary.contains("… and"), "{summary}");
         assert!(summary.contains("  mods/m11.jar\n"), "{summary}");
     }
-    #[test]
-    fn plan_json_has_profile_plan_and_risk() {
-        let text = plan_json("ATM10", &fixture_plan(), None).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["profile"], "ATM10");
-        assert_eq!(value["plan"]["to_version"], "4.12");
-        assert_eq!(
-            value["plan"]["additions"][0]["rel_path"],
-            "mods/upstream-a-new.jar"
-        );
-        assert!(value["first_update_risk"].is_null());
 
-        let risky = plan_json(
-            "ATM10",
-            &fixture_plan(),
-            Some(FirstUpdateRisk {
-                removals: 2,
-                overwrites: 1,
-            }),
-        )
-        .unwrap();
-        let value: serde_json::Value = serde_json::from_str(&risky).unwrap();
-        assert_eq!(
-            value["first_update_risk"],
-            serde_json::json!({"removals": 2, "overwrites": 1})
+    #[test]
+    fn version_patches_get_their_own_block() {
+        use crate::core::patches::{PatchBase, PatchOutcome, PatchPreview};
+        let mut plan = fixture_plan();
+        plan.version_patches = vec![PatchPreview {
+            path: PathBuf::from("config/MiniMOTD/main.conf"),
+            base: PatchBase::Live,
+            outcome: PatchOutcome::Patch,
+            matches: 1,
+            base_sha256: None,
+            sha256: None,
+        }];
+        let summary = plan_summary(&fixture_profile(), &plan, true, true);
+        assert!(
+            summary.contains("Version patches\n  ~ 1 file\n"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("  ~ config/MiniMOTD/main.conf (version patch)"),
+            "{summary}"
         );
     }
 }

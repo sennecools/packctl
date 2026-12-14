@@ -3,7 +3,11 @@
 use std::io::IsTerminal;
 
 use crate::cli::prompt::{dialoguer_error, require_tty};
-use crate::core::updater::{ExecuteOptions, UpdateOutcome, Updater};
+use crate::core::staged::remove_stage;
+use crate::core::updater::{
+    BLOCKED_FIRST_UPDATE, BLOCKED_FORCE_SYNC, BLOCKED_LOADER, BlockedReason, ExecuteOptions,
+    UpdateOutcome, Updater,
+};
 use crate::error::{PackError, Result};
 use crate::providers::VersionSelector;
 
@@ -88,7 +92,109 @@ fn execute_options(server: Option<&str>, force_sync: bool) -> ExecuteOptions {
     ExecuteOptions {
         force_sync,
         adopt_command: Some(crate::cli::adopt::adopt_command(server)),
+        no_lifecycle: false,
     }
+}
+
+/// Command-line switches for `packctl update --apply-staged`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StagedFlags {
+    /// Print the full file-level plan.
+    pub verbose: bool,
+    /// Apply even when the plan deletes or overwrites files packctl did not
+    /// write.
+    pub force_sync: bool,
+    /// Apply even when the target needs another or a newer mod loader.
+    pub allow_loader_change: bool,
+    /// The server is already stopped and something else starts it again.
+    pub no_lifecycle: bool,
+    /// Print the result as JSON.
+    pub json: bool,
+}
+
+/// Applies the plan `packctl plan --stage-only` kept under `digest`, without
+/// prompting. Refuses when the server, overlay, ignore rules or state
+/// changed since (exit 4), or when the plan is blocked and the matching
+/// switch was not given (exit 5).
+pub async fn run_staged(server: Option<&str>, digest: &str, flags: StagedFlags) -> Result<()> {
+    let profile = crate::config::profile::resolve_profile(server)?;
+    let updater = Updater::from_profile(&profile)?;
+    let prepared = updater.prepare_staged(digest)?;
+
+    let blocked: Vec<BlockedReason> = prepared
+        .blocked_reasons()
+        .into_iter()
+        .filter(|reason| match reason.code.as_str() {
+            BLOCKED_FORCE_SYNC | BLOCKED_FIRST_UPDATE => !flags.force_sync,
+            BLOCKED_LOADER => !flags.allow_loader_change,
+            _ => true,
+        })
+        .collect();
+    if !blocked.is_empty() {
+        let reasons: Vec<String> = blocked
+            .iter()
+            .map(|reason| format!("  {}: {}", reason.code, reason.message))
+            .collect();
+        return Err(PackError::Blocked(format!(
+            "staged plan {digest} is blocked; nothing was changed:\n{}",
+            reasons.join("\n")
+        )));
+    }
+
+    if !flags.json {
+        out!(
+            "{}",
+            crate::cli::plan::render_plan(&profile, &prepared, server, flags.verbose)
+        );
+    }
+    let options = ExecuteOptions {
+        no_lifecycle: flags.no_lifecycle,
+        ..execute_options(server, flags.force_sync)
+    };
+    let outcome = updater.execute(&prepared, &options).await?;
+    remove_stage(&profile.server.root, digest)?;
+
+    if flags.json {
+        outln!(
+            "{}",
+            staged_outcome_json(digest, &prepared.plan.to_version, &outcome)?
+        );
+    } else if outcome.committed || outcome.snapshot.is_some() {
+        out!("{}", success_summary(&outcome));
+    } else {
+        outln!("Already up to date ({}).", prepared.plan.to_version);
+    }
+    Ok(())
+}
+
+/// The `update --apply-staged --json` result.
+fn staged_outcome_json(digest: &str, target: &str, outcome: &UpdateOutcome) -> Result<String> {
+    #[derive(serde::Serialize)]
+    struct StagedOutcome<'a> {
+        schema_version: u32,
+        plan_digest: &'a str,
+        target_version: &'a str,
+        committed: bool,
+        upstream_writes: usize,
+        overlay_copied: usize,
+        patched: usize,
+        snapshot: Option<&'a std::path::Path>,
+        pruned_snapshots: &'a [std::path::PathBuf],
+        prune_error: Option<&'a str>,
+    }
+    serde_json::to_string_pretty(&StagedOutcome {
+        schema_version: crate::core::report::PLAN_SCHEMA_VERSION,
+        plan_digest: digest,
+        target_version: target,
+        committed: outcome.committed,
+        upstream_writes: outcome.upstream_writes,
+        overlay_copied: outcome.overlay_copied,
+        patched: outcome.patched,
+        snapshot: outcome.snapshot.as_ref().map(|s| s.dir.as_path()),
+        pruned_snapshots: &outcome.pruned_snapshots,
+        prune_error: outcome.prune_error.as_deref(),
+    })
+    .map_err(|err| PackError::Parse(format!("failed to serialize the result: {err}")))
 }
 
 /// Switches that apply an ordinary plan without prompting.
@@ -177,9 +283,21 @@ fn success_summary(outcome: &UpdateOutcome) -> String {
         "  overlay: {} files copied",
         outcome.overlay_copied
     ));
+    if outcome.patched > 0 {
+        lines.push(format!("  version patches: {} files", outcome.patched));
+    }
     if let Some(snapshot) = &outcome.snapshot {
         lines.push("Rollback snapshot:".to_string());
         lines.push(format!("  {}", snapshot.dir.display()));
+    }
+    if !outcome.pruned_snapshots.is_empty() {
+        lines.push(format!(
+            "Pruned {} old snapshot(s) to keep max_snapshots.",
+            outcome.pruned_snapshots.len()
+        ));
+    }
+    if let Some(error) = &outcome.prune_error {
+        lines.push(format!("Warning: pruning old snapshots failed: {error}"));
     }
     lines.join("\n") + "\n"
 }
@@ -216,6 +334,7 @@ mod tests {
             overlay_copied: 1,
             snapshot: Some(snapshot()),
             committed: true,
+            ..UpdateOutcome::default()
         };
 
         let summary = success_summary(&outcome);
@@ -232,12 +351,7 @@ mod tests {
 
     #[test]
     fn success_summary_omits_snapshot_when_absent() {
-        let outcome = UpdateOutcome {
-            upstream_writes: 0,
-            overlay_copied: 0,
-            snapshot: None,
-            committed: false,
-        };
+        let outcome = UpdateOutcome::default();
 
         let summary = success_summary(&outcome);
 
