@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Staged plans.** `packctl plan --stage-only` keeps the prepared pack under
+  `.packctl/staged/<plan_digest>/`; `packctl update --apply-staged <digest>`
+  applies exactly that plan later, after re-hashing the stage and re-planning
+  against the live server, and changes nothing when the digest drifted (exit 4)
+  or the plan is blocked (exit 5). `--no-lifecycle` leaves stopping and starting
+  the server to an external orchestrator; `--allow-loader-change` accepts a
+  loader upgrade; `--json` prints the result.
+- **Stable `plan --json`** (`schema_version` 1): plan digest, current and
+  target versions, artifact id and SHA-1/SHA-256, old and new loader,
+  added/updated/removed/preserved files, version patches, warnings and
+  blocked reasons.
+- **`[[version_patches]]`** in a profile: regex replacements with `{version}`,
+  `{version_name}` and `{version_id}` that keep a file's version text current
+  without an overlay copy. Patterns are validated when the profile loads.
+- **`max_snapshots`** in a profile prunes the oldest snapshots after each
+  successful update.
+- Loader detection reads AMP's instance config, `run.sh`/`run.bat`, and the
+  server pack's `variables.txt`, `server-setup-config.yaml`, start scripts and
+  installer jars, so CurseForge server packs report their loader too.
+
 - **Modrinth provider** (`provider = "modrinth"`). packctl downloads the
   `.mrpack`, verifies it, and builds the server side in staging: verified file
   downloads, then `overrides/`, then `server-overrides/`. Client-only files are
@@ -54,6 +74,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PACKCTL_VERIFY_ATTESTATION=1` (requires the GitHub CLI).
 
 ### Changed
+
+- `plan --json` prints the versioned report described in
+  [docs/commands.md](docs/commands.md#plan) instead of the internal plan
+  structure.
+- An overlay file at a path `.packctlignore` protects is no longer applied:
+  the plan warns and keeps the live file, so a stale overlay copy can never
+  reset runtime data such as a permissions database.
 
 - **Breaking: `update` refuses risky plans without `--force-sync`.** The first
   update of a server packctl has no record of is refused when it would delete

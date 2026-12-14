@@ -1260,6 +1260,7 @@ mod tests {
                 files,
                 requirements: None,
                 notices: Vec::new(),
+                artifact: None,
             };
             let profile = test_profile(&root, &root.join("overlay"));
             Fixture {

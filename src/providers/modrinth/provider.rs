@@ -398,6 +398,11 @@ impl PackProvider for ModrinthProvider {
             .fetch(std::slice::from_ref(&file.url), &mrpack, &expected)
             .await?;
 
+        let artifact = crate::providers::PackArtifact::from_file(
+            mr_version.id.clone(),
+            sanitize(&file.filename),
+            &mrpack,
+        )?;
         let server_root = staging.join("server");
         let ctx = MrpackContext {
             fetcher: self.fetcher.as_ref(),
@@ -420,6 +425,7 @@ impl PackProvider for ModrinthProvider {
             files: outcome.files,
             requirements: Some(outcome.requirements),
             notices: outcome.notices,
+            artifact: Some(artifact),
         })
     }
 

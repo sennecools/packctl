@@ -41,6 +41,7 @@ Relative paths in a profile resolve against the folder that holds the profile fi
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `name` | no | Display name. Defaults to the file name for global profiles. |
+| `max_snapshots` | no | Keep at most this many rollback snapshots (at least 1); older ones are pruned after each successful update. Without it every snapshot is kept. Write it above the first `[section]`, or TOML puts it inside that section (packctl refuses that). |
 
 ### `[server]`
 
@@ -88,6 +89,33 @@ Required when `type = "command"`.
 | Field | Meaning |
 | --- | --- |
 | `api_key` | The encrypted CurseForge API key, written by `packctl apikey` or `create --apikey`. Never edit it by hand. |
+
+### `[[version_patches]]`
+
+Optional, repeatable. After the pack and the overlay are applied, each patch replaces what a regular expression
+matches in one file and keeps everything else byte for byte, so a file that only needs the pack version in it (a MOTD,
+a server-list description) does not have to live in the overlay, where it would go stale.
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `path` | yes | The file, relative to the server root. Not one of packctl's own files. |
+| `pattern` | yes | A regular expression ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)). It must compile and must not match the empty string; both are checked when the profile loads. |
+| `replacement` | yes | The new text. `{version}` is the version number (`5.2` for `All the Mods 10-5.2`: the provider's number when it has one, else the last dotted number in the name), `{version_name}` the full version name, `{version_id}` the provider's id; `$1` and `${name}` insert capture groups. |
+
+```toml
+[[version_patches]]
+path = "config/MiniMOTD/main.conf"
+pattern = 'ATM10 v[0-9.]+'
+replacement = "ATM10 v{version}"
+```
+
+- Make the pattern match its own output (`v[0-9.]+`, not `v5\.1`), so the next update can replace the version again.
+- A patch works on the pack's new file when the update writes it, otherwise on the live file. It also edits a file
+  `.packctlignore` protects: naming a file in a patch is explicit, and only the matched text changes.
+- A file the overlay provides is never patched (the plan warns); edit the overlay copy or remove it.
+- A patch that matches nothing, or whose file does not exist, is a plan warning, not an error.
+- `plan` lists every patched file, `plan --json` has them under `version_patches`, the rollback snapshot covers them,
+  and a patched pack file stays accepted, so the next plan does not restore it.
 
 ## Controller
 

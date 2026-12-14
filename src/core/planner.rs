@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::ignore::IgnoreRules;
 use crate::core::overlay::OverlayFile;
 use crate::core::ownership::FilePolicy;
+use crate::core::patches::{PatchOutcome, PatchPreview};
 use crate::core::reserved::{ReservedPaths, skipped_notice};
 use crate::core::state::{InstalledState, ManagedFile};
 use crate::error::{PackError, Result};
@@ -90,6 +91,26 @@ pub struct OverlayChange {
     pub live_drift: bool,
 }
 
+/// Why a path the update could have touched is kept as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreservedReason {
+    /// `.packctlignore` protects it from the pack and the sweep.
+    Ignored,
+    /// Persistent runtime data (world, player lists, ...).
+    Persistent,
+    /// An overlay file at a path `.packctlignore` protects; it is not applied.
+    OverlayIgnored,
+}
+
+/// A path the update keeps although the pack or the overlay has it, or the
+/// sweep would otherwise reach it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PreservedPath {
+    pub path: PathBuf,
+    pub reason: PreservedReason,
+}
+
 /// An informational note attached to a plan (never an error in V1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanNotice {
@@ -142,6 +163,13 @@ pub struct UpdatePlan {
     /// versions), when the provider reports it.
     #[serde(default)]
     pub requirements: Option<PackRequirements>,
+    /// Paths kept as they are (see [`PreservedPath`]).
+    #[serde(default)]
+    pub preserved: Vec<PreservedPath>,
+    /// What the profile's version patches do, one entry per file. Filled in
+    /// by the updater; the planner leaves it empty.
+    #[serde(default)]
+    pub version_patches: Vec<PatchPreview>,
 }
 
 impl UpdatePlan {
@@ -154,6 +182,15 @@ impl UpdatePlan {
             && self.modifications.is_empty()
             && self.removals.is_empty()
             && self.overlay_changes.iter().all(|change| !change.pending)
+            && self.pending_patch_count() == 0
+    }
+
+    /// How many files a version patch changes.
+    pub fn pending_patch_count(&self) -> usize {
+        self.version_patches
+            .iter()
+            .filter(|patch| patch.outcome == PatchOutcome::Patch)
+            .count()
     }
 
     /// How many upstream (non-overlay) file changes the plan contains.
@@ -252,7 +289,7 @@ impl UpdatePlanner {
         overlay: &[OverlayFile],
     ) -> Result<UpdatePlan> {
         let live: Vec<PathBuf> = from.managed_files.keys().map(PathBuf::from).collect();
-        self.build_plan_with_inputs(from, desired, overlay, &live, None)
+        self.build_plan_with_inputs(from, desired, overlay, &live, &[], None)
     }
 
     /// Builds a plan against a live server root.
@@ -277,14 +314,18 @@ impl UpdatePlanner {
         server_root: &Path,
     ) -> Result<UpdatePlan> {
         let mut live = Vec::new();
+        let mut ignored_live = Vec::new();
         for dir in pack_owned_dirs(desired, &self.reserved) {
-            collect_live_files(
+            walk_live_files(
                 server_root,
                 Path::new(&dir),
-                &self.policy,
-                &self.ignore,
-                &self.reserved,
+                &LiveWalk {
+                    policy: &self.policy,
+                    ignore: &self.ignore,
+                    reserved: &self.reserved,
+                },
                 &mut live,
+                &mut ignored_live,
             )?;
         }
         let mut seen: HashSet<String> = live.iter().map(|rel| rel_key(rel)).collect();
@@ -293,7 +334,14 @@ impl UpdatePlanner {
                 live.push(rel);
             }
         }
-        self.build_plan_with_inputs(from, desired, overlay, &live, Some(server_root))
+        self.build_plan_with_inputs(
+            from,
+            desired,
+            overlay,
+            &live,
+            &ignored_live,
+            Some(server_root),
+        )
     }
 
     fn build_plan_with_inputs(
@@ -302,8 +350,17 @@ impl UpdatePlanner {
         desired: &PreparedPack,
         overlay: &[OverlayFile],
         live: &[PathBuf],
+        ignored_live: &[PathBuf],
         server_root: Option<&Path>,
     ) -> Result<UpdatePlan> {
+        let mut preserved: BTreeSet<PreservedPath> = ignored_live
+            .iter()
+            .map(|path| PreservedPath {
+                path: PathBuf::from(rel_key(path)),
+                reason: PreservedReason::Ignored,
+            })
+            .collect();
+        let (overlay, ignored_overlay) = split_ignored_overlay(overlay, &self.ignore);
         let desired_files: HashMap<String, &PreparedFile> = desired
             .files
             .iter()
@@ -311,7 +368,7 @@ impl UpdatePlanner {
             .collect();
         let overlay_files: HashMap<String, &OverlayFile> = overlay
             .iter()
-            .map(|file| (rel_key(&file.rel_path), file))
+            .map(|file| (rel_key(&file.rel_path), *file))
             .collect();
 
         let mut additions = Vec::new();
@@ -328,6 +385,17 @@ impl UpdatePlanner {
                 message: message.clone(),
             })
             .collect();
+        for file in &ignored_overlay {
+            preserved.insert(PreservedPath {
+                path: file.rel_path.clone(),
+                reason: PreservedReason::OverlayIgnored,
+            });
+            notices.push(PlanNotice {
+                path: Some(file.rel_path.clone()),
+                verbose_only: false,
+                message: ignored_overlay_notice(&file.rel_path),
+            });
+        }
 
         // Rule 1: removals.
         //
@@ -372,7 +440,18 @@ impl UpdatePlanner {
         let mut reserved_skipped = Vec::new();
         for (path, desired_file) in &desired_files {
             let rel = Path::new(path);
-            if self.policy.is_persistent(rel) || self.ignore.is_ignored(rel) {
+            let reason = if self.ignore.is_ignored(rel) {
+                Some(PreservedReason::Ignored)
+            } else if self.policy.is_persistent(rel) {
+                Some(PreservedReason::Persistent)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                preserved.insert(PreservedPath {
+                    path: PathBuf::from(path),
+                    reason,
+                });
                 continue;
             }
             if self.reserved.is_reserved(rel) {
@@ -444,7 +523,7 @@ impl UpdatePlanner {
         // informational conflict notice is raised (on every update, not just
         // the first one after the overlay took over the path).
         let mut overlay_changes = Vec::new();
-        for overlay_file in overlay {
+        for overlay_file in overlay.iter().copied() {
             let path = rel_key(&overlay_file.rel_path);
             let previous = from
                 .managed_files
@@ -516,8 +595,31 @@ impl UpdatePlanner {
             unmanaged_removals,
             unmanaged_overwrites,
             requirements: desired.requirements.clone(),
+            preserved: preserved.into_iter().collect(),
+            version_patches: Vec::new(),
         })
     }
+}
+
+/// Splits overlay files into those the update applies and those at paths
+/// `.packctlignore` protects, which are never applied: an ignored path holds
+/// runtime data (a permissions database, say) that a stale overlay copy must
+/// not overwrite.
+pub fn split_ignored_overlay<'a>(
+    overlay: &'a [OverlayFile],
+    ignore: &IgnoreRules,
+) -> (Vec<&'a OverlayFile>, Vec<&'a OverlayFile>) {
+    overlay
+        .iter()
+        .partition(|file| !ignore.is_ignored(&file.rel_path))
+}
+
+/// The warning for an overlay file `.packctlignore` keeps from being applied.
+fn ignored_overlay_notice(rel: &Path) -> String {
+    format!(
+        "Overlay file not applied\n  {} is protected by .packctlignore, so the overlay copy is skipped and the live file is kept.\n  Remove the overlay copy, or the .packctlignore rule if the overlay should win.",
+        rel.display()
+    )
 }
 
 /// True when the installed state shows packctl wrote `key`: as an upstream
@@ -634,6 +736,35 @@ pub(crate) fn collect_live_files(
     reserved: &ReservedPaths,
     out: &mut Vec<PathBuf>,
 ) -> Result<()> {
+    let walk = LiveWalk {
+        policy,
+        ignore,
+        reserved,
+    };
+    walk_live_files(root, rel_dir, &walk, out, &mut Vec::new())
+}
+
+/// The rules [`walk_live_files`] skips subtrees by.
+struct LiveWalk<'a> {
+    policy: &'a FilePolicy,
+    ignore: &'a IgnoreRules,
+    reserved: &'a ReservedPaths,
+}
+
+/// [`collect_live_files`], also listing the files and folders
+/// `.packctlignore` kept out of the walk in `ignored`.
+fn walk_live_files(
+    root: &Path,
+    rel_dir: &Path,
+    walk: &LiveWalk<'_>,
+    out: &mut Vec<PathBuf>,
+    ignored: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let LiveWalk {
+        policy,
+        ignore,
+        reserved,
+    } = walk;
     let dir = if rel_dir.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
@@ -660,13 +791,22 @@ pub(crate) fn collect_live_files(
             continue;
         }
         if metadata.is_dir() {
-            if !policy.is_persistent(&rel) && !ignore.is_ignored(&rel) {
-                collect_live_files(root, &rel, policy, ignore, reserved, out)?;
+            if policy.is_persistent(&rel) {
+                continue;
+            }
+            if ignore.is_ignored(&rel) {
+                ignored.push(rel);
+            } else {
+                walk_live_files(root, &rel, walk, out, ignored)?;
             }
             continue;
         }
-        if metadata.is_file() && !ignore.is_ignored(&rel) {
-            out.push(rel);
+        if metadata.is_file() {
+            if ignore.is_ignored(&rel) {
+                ignored.push(rel);
+            } else {
+                out.push(rel);
+            }
         }
     }
     Ok(())
@@ -812,6 +952,7 @@ mod tests {
             files,
             requirements: None,
             notices: Vec::new(),
+            artifact: None,
         }
     }
 
@@ -1827,6 +1968,7 @@ mod tests {
                     command: None,
                 },
                 secrets: SecretsSection::default(),
+                update: crate::config::profile::UpdatePolicy::default(),
             })
         };
 
@@ -2042,27 +2184,88 @@ mod tests {
     }
 
     #[test]
-    fn overlay_still_applies_to_ignored_paths() {
+    fn overlay_never_applies_to_ignored_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("server");
         write(&root, "config/luckperms/luckperms.conf", b"runtime");
+        write(&root, "config/luckperms/luckperms-h2.mv.db", b"live-db");
         write(&root, "config/mod.toml", b"pack");
 
         let desired = pack("1", "id-1", vec![staged("config/mod.toml", "pack-new")]);
-        let overlay = vec![overlay_file("config/luckperms/luckperms.conf", "overlay")];
-        let ignore = parse_rules("config/luckperms\n").unwrap();
+        let overlay = vec![
+            overlay_file("config/luckperms/luckperms.conf", "overlay"),
+            overlay_file("config/luckperms/luckperms-h2.mv.db", "stale-db"),
+            overlay_file("config/other.toml", "other"),
+        ];
+        let ignore = parse_rules("config/luckperms\n**/*.mv.db\n").unwrap();
 
         let plan = UpdatePlanner::new(FilePolicy::default_policy())
             .with_ignore(ignore)
             .build_plan_for_server(&InstalledState::default(), &desired, &overlay, &root)
             .unwrap();
 
-        assert!(
-            plan.overlay_changes
-                .iter()
-                .any(|c| c.rel_path == Path::new("config/luckperms/luckperms.conf")),
-            "overlay content must still apply even when the path is ignored"
+        assert_eq!(
+            overlay_rels(&plan.overlay_changes),
+            vec![PathBuf::from("config/other.toml")],
+            "ignored overlay files are never planned"
         );
         assert!(!rels(&plan.removals).contains(&PathBuf::from("config/luckperms/luckperms.conf")));
+        for path in [
+            "config/luckperms/luckperms-h2.mv.db",
+            "config/luckperms/luckperms.conf",
+        ] {
+            assert!(
+                plan.preserved.contains(&PreservedPath {
+                    path: PathBuf::from(path),
+                    reason: PreservedReason::OverlayIgnored,
+                }),
+                "{path} preserved: {:?}",
+                plan.preserved
+            );
+            assert!(
+                plan.notices
+                    .iter()
+                    .any(|n| n.path.as_deref() == Some(Path::new(path))
+                        && n.message.starts_with("Overlay file not applied")),
+                "{path} warned: {:?}",
+                plan.notices
+            );
+        }
+        assert!(
+            plan.preserved.contains(&PreservedPath {
+                path: PathBuf::from("config/luckperms"),
+                reason: PreservedReason::Ignored,
+            }),
+            "the ignored live folder is reported: {:?}",
+            plan.preserved
+        );
+    }
+
+    #[test]
+    fn ignored_and_persistent_pack_files_are_reported_as_preserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("server");
+        write(&root, "config/keep.toml", b"mine");
+        let desired = pack(
+            "1",
+            "id-1",
+            vec![
+                staged("config/keep.toml", "pack"),
+                staged("server.properties", "pack-props"),
+            ],
+        );
+        let plan = UpdatePlanner::new(FilePolicy::default_policy())
+            .with_ignore(parse_rules("config/keep.toml\n").unwrap())
+            .build_plan_for_server(&InstalledState::default(), &desired, &[], &root)
+            .unwrap();
+        assert!(plan.preserved.contains(&PreservedPath {
+            path: PathBuf::from("config/keep.toml"),
+            reason: PreservedReason::Ignored,
+        }));
+        assert!(plan.preserved.contains(&PreservedPath {
+            path: PathBuf::from("server.properties"),
+            reason: PreservedReason::Persistent,
+        }));
+        assert!(plan.modifications.is_empty() && plan.additions.is_empty());
     }
 }

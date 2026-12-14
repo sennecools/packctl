@@ -136,6 +136,39 @@ pub struct PreparedFile {
     pub sha256: String,
 }
 
+/// The archive a prepared version was built from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackArtifact {
+    /// The provider's id for the archive: the CurseForge server-pack file
+    /// id, the Modrinth version id, or the local archive's file name.
+    pub id: String,
+    pub file_name: String,
+    pub size: u64,
+    pub sha1: String,
+    pub sha256: String,
+}
+
+impl PackArtifact {
+    /// Describes the archive at `path`, hashing it.
+    pub fn from_file(
+        id: impl Into<String>,
+        file_name: impl Into<String>,
+        path: &Path,
+    ) -> Result<Self> {
+        let size = std::fs::metadata(path)
+            .map_err(|e| PackError::io(format!("stat '{}'", path.display()), e))?
+            .len();
+        let (sha1, sha256) = crate::fs::hashing::sha1_sha256_file(path)?;
+        Ok(PackArtifact {
+            id: id.into(),
+            file_name: file_name.into(),
+            size,
+            sha1,
+            sha256,
+        })
+    }
+}
+
 /// A prepared (downloaded + extracted) upstream version in staging.
 #[derive(Debug)]
 pub struct PreparedPack {
@@ -149,6 +182,8 @@ pub struct PreparedPack {
     /// Informational notes from preparation (for example a stripped wrapper
     /// directory); the planner shows them as plan notices.
     pub notices: Vec<String>,
+    /// The archive the version was built from, when there is one.
+    pub artifact: Option<PackArtifact>,
 }
 
 /// Resolves and prepares modpacks.

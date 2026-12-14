@@ -20,28 +20,36 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 
 use crate::config::profile::ServerProfile;
-use crate::controllers::ServerController;
+use crate::controllers::{ServerController, ServerStatus};
 use crate::core::adopt::{AdoptContext, AdoptOptions, AdoptReport, classify_server};
 use crate::core::detect::{Detection, MAX_CANDIDATES, live_jar_prints, pick, score};
 use crate::core::executor::UpdateExecutor;
 use crate::core::ignore::IgnoreRules;
-use crate::core::loader::{detect_installed_loader, loader_notice};
+use crate::core::loader::{LoaderReport, detect_live_loader, detect_pack_loader, loader_notice};
 use crate::core::overlay::{OverlayEngine, OverlayFile};
 use crate::core::ownership::FilePolicy;
+use crate::core::patches::{
+    PatchBase, PatchOutcome, PatchPreview, VersionValues, apply_to_live, patches_by_path, preview,
+};
 use crate::core::planner::PlanNotice;
-use crate::core::planner::{UpdatePlan, UpdatePlanner};
+use crate::core::planner::{UpdatePlan, UpdatePlanner, split_ignored_overlay};
 use crate::core::reserved::{IGNORE_FILE, ReservedPaths};
-use crate::core::snapshot::{Snapshot, create_snapshot, create_state_refresh_snapshot};
+use crate::core::snapshot::{
+    Snapshot, create_snapshot, create_state_refresh_snapshot, prune_snapshots,
+};
 use crate::core::staging::StagingDir;
 use crate::core::state::{InstalledState, ManagedFile, StateStore};
 use crate::core::validation::{Severity, has_errors, validate};
 use crate::error::{PackError, Result};
 use crate::providers::{
-    PackProvider, PackRef, PackVersion, PreparedPack, ResolvedPackVersion, VersionSelector,
+    LoaderRequirement, PackProvider, PackRef, PackRequirements, PackVersion, PreparedPack,
+    ResolvedPackVersion, VersionSelector,
 };
 
 /// Everything needed to run a single planned update.
 pub struct PreparedUpdate {
+    /// The overlay files the update applies (those `.packctlignore` protects
+    /// are left out; the plan lists them as preserved).
     pub overlay_files: Vec<OverlayFile>,
     pub plan: UpdatePlan,
     pub prepared: PreparedPack,
@@ -51,16 +59,57 @@ pub struct PreparedUpdate {
     pub reserved: ReservedPaths,
     /// The installed state the plan was built against.
     pub state: InstalledState,
-    /// Held so the staged sources remain valid for the duration of execution.
-    pub staging: StagingDir,
+    /// Held so the staged sources remain valid for the duration of
+    /// execution; `None` for a stage kept under `.packctl/staged/`, which
+    /// outlives the process.
+    pub staging: Option<StagingDir>,
     /// The provider and project the new state records.
     pub source: StateSource,
+    /// The loader the server runs now, when it can be told.
+    pub live_loader: Option<LoaderReport>,
+    /// The loader the target version needs, when it can be told.
+    pub pack_loader: Option<LoaderReport>,
 }
 
+/// Why a plan cannot be applied unattended.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BlockedReason {
+    /// `force_sync_required`, `first_update_unmanaged` or
+    /// `loader_upgrade_required`.
+    pub code: String,
+    pub message: String,
+}
+
+/// `force_sync_required`: the plan deletes or overwrites files packctl did
+/// not write.
+pub const BLOCKED_FORCE_SYNC: &str = "force_sync_required";
+/// `first_update_unmanaged`: the first update of a server packctl has no
+/// record of would delete or overwrite files.
+pub const BLOCKED_FIRST_UPDATE: &str = "first_update_unmanaged";
+/// `loader_upgrade_required`: the target needs another loader or a newer
+/// loader version than the server runs; packctl does not install loaders.
+pub const BLOCKED_LOADER: &str = "loader_upgrade_required";
+
 impl PreparedUpdate {
-    /// The state a successful execution records (without the timestamp).
+    /// The state a successful execution records (without the timestamp),
+    /// with the version patches as previewed.
     pub fn next_state(&self) -> InstalledState {
-        let (managed_files, overlay_shadowed) = managed_files_for(
+        let patched: Vec<(String, String)> = self
+            .plan
+            .version_patches
+            .iter()
+            .filter(|patch| matches!(patch.outcome, PatchOutcome::Patch | PatchOutcome::UpToDate))
+            .filter_map(|patch| Some((rel_key(&patch.path), patch.sha256.clone()?)))
+            .collect();
+        self.next_state_with(&patched)
+    }
+
+    /// The state to record when the version-patched files ended with the
+    /// given `(path, sha256)` contents: a patched pack file keeps its pack
+    /// fingerprint and records the patched content as its accepted local
+    /// variant, so the next plan neither restores nor re-reports it.
+    pub fn next_state_with(&self, patched: &[(String, String)]) -> InstalledState {
+        let (mut managed_files, overlay_shadowed) = managed_files_for(
             &FilePolicy::default_policy(),
             &self.prepared,
             &self.overlay_files,
@@ -68,6 +117,11 @@ impl PreparedUpdate {
             &self.reserved,
             &self.state,
         );
+        for (key, sha256) in patched {
+            if let Some(record) = managed_files.get_mut(key) {
+                record.local_sha256 = (record.sha256 != *sha256).then(|| sha256.clone());
+            }
+        }
         InstalledState {
             installed_version: Some(self.plan.to_version.clone()),
             provider_version_id: Some(self.plan.to_id.clone()),
@@ -102,6 +156,72 @@ impl PreparedUpdate {
     /// ([`first_update_risk`]).
     pub fn needs_force_sync(&self) -> bool {
         self.plan.needs_force_sync() || self.first_update_risk().is_some()
+    }
+
+    /// True when the target version needs a loader the server does not run
+    /// (another loader, or a newer version of its loader).
+    pub fn needs_loader_upgrade(&self) -> bool {
+        match (&self.pack_loader, &self.live_loader) {
+            (Some(target), Some(live)) => target.needs_upgrade_from(live),
+            _ => false,
+        }
+    }
+
+    /// True when the target's loader differs from the live one (see
+    /// [`LoaderReport::differs_from`]); false when either is unknown.
+    pub fn loader_changed(&self) -> bool {
+        match (&self.pack_loader, &self.live_loader) {
+            (Some(target), Some(live)) => target.differs_from(live),
+            _ => false,
+        }
+    }
+
+    /// Why this plan cannot be applied unattended, if anything.
+    pub fn blocked_reasons(&self) -> Vec<BlockedReason> {
+        let mut reasons = Vec::new();
+        if self.plan.needs_force_sync() {
+            reasons.push(BlockedReason {
+                code: BLOCKED_FORCE_SYNC.to_string(),
+                message: format!(
+                    "the plan deletes {} and overwrites {} packctl never installed, and overwrites {} changed outside packctl; apply with --force-sync",
+                    count_files(self.plan.unmanaged_removals.len()),
+                    count_files(self.plan.unmanaged_overwrites.len()),
+                    count_files(self.plan.live_drift_paths().len()),
+                ),
+            });
+        }
+        if let Some(risk) = self.first_update_risk() {
+            reasons.push(BlockedReason {
+                code: BLOCKED_FIRST_UPDATE.to_string(),
+                message: format!(
+                    "first update of a server packctl has no record of: {} would be deleted and {} overwritten; run 'packctl adopt' first, or apply with --force-sync",
+                    count_files(risk.removals),
+                    count_files(risk.overwrites),
+                ),
+            });
+        }
+        if self.needs_loader_upgrade()
+            && let (Some(target), Some(live)) = (&self.pack_loader, &self.live_loader)
+        {
+            reasons.push(BlockedReason {
+                code: BLOCKED_LOADER.to_string(),
+                message: format!(
+                    "the target needs {}, the server runs {}; install the loader first, or apply with --allow-loader-change",
+                    target.detected().describe(),
+                    live.detected().describe(),
+                ),
+            });
+        }
+        reasons
+    }
+}
+
+/// `1 file` / `3 files`.
+fn count_files(n: usize) -> String {
+    if n == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{n} files")
     }
 }
 
@@ -192,7 +312,7 @@ impl StateSource {
 /// The installed state as the planner sees it: version ids recorded from
 /// another provider or project mean nothing here, so they are dropped and
 /// the plan is built against the recorded files alone.
-fn planning_view(state: InstalledState, source: &StateSource) -> InstalledState {
+pub(crate) fn planning_view(state: InstalledState, source: &StateSource) -> InstalledState {
     if source.differs_from(&state) {
         InstalledState {
             provider_version_id: None,
@@ -329,6 +449,10 @@ pub struct ExecuteOptions {
     /// `packctl adopt atm10`), for the hint in a first-update refusal.
     /// Defaults to `packctl adopt`.
     pub adopt_command: Option<String>,
+    /// Someone else stops and starts the server (an orchestrator that also
+    /// takes its own backup): the server must already be stopped, and
+    /// packctl neither stops nor starts it.
+    pub no_lifecycle: bool,
 }
 
 impl ExecuteOptions {
@@ -346,12 +470,18 @@ impl ExecuteOptions {
 }
 
 /// The result of executing an update.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct UpdateOutcome {
     pub upstream_writes: usize,
     pub overlay_copied: usize,
+    /// Files a version patch changed.
+    pub patched: usize,
     pub snapshot: Option<Snapshot>,
     pub committed: bool,
+    /// Snapshots removed to keep `max_snapshots`.
+    pub pruned_snapshots: Vec<PathBuf>,
+    /// Why pruning failed, when it did; the update itself succeeded.
+    pub prune_error: Option<String>,
 }
 
 /// Orchestrates a full update for one server profile.
@@ -434,6 +564,17 @@ impl Updater {
     /// Resolves the requested version, stages the upstream pack, scans the
     /// overlay, and builds the exact [`UpdatePlan`] that `execute` will run.
     pub async fn prepare_update(&self, selector: &VersionSelector) -> Result<PreparedUpdate> {
+        self.prepare_update_in(selector, None).await
+    }
+
+    /// [`Updater::prepare_update`], staging under `staging_base` instead of
+    /// the system temp dir (a stage that is kept must live on the server's
+    /// filesystem so it can be moved into `.packctl/staged/`).
+    pub async fn prepare_update_in(
+        &self,
+        selector: &VersionSelector,
+        staging_base: Option<&Path>,
+    ) -> Result<PreparedUpdate> {
         let state = self.load_state()?;
 
         // Version ids from another provider or project mean nothing here, so
@@ -445,19 +586,60 @@ impl Updater {
         let state = planning_view(state, &source);
 
         let (resolved, latest_notice) = self.resolve_target(selector, &state).await?;
-        let staging = StagingDir::create_default()?;
+        let staging = match staging_base {
+            Some(base) => StagingDir::create_in(base)?,
+            None => StagingDir::create_default()?,
+        };
         let prepared = self.provider.prepare(&resolved, &staging.root).await?;
-        let overlay_files = OverlayEngine::new(self.profile.overlay.path.clone()).scan()?;
-        let ignore = load_ignore_rules(&self.profile.server.root)?;
+        let notices = [changed_notice, latest_notice]
+            .into_iter()
+            .flatten()
+            .collect();
+        self.plan_prepared(state, source, prepared, Some(staging), notices)
+    }
+
+    /// Plans an update to an already prepared pack against the live server:
+    /// the shared second half of [`Updater::prepare_update_in`] and of
+    /// applying a kept stage. `notices` go before the duplicate-mod,
+    /// loader and version-patch notices.
+    pub(crate) fn plan_prepared(
+        &self,
+        state: InstalledState,
+        source: StateSource,
+        prepared: PreparedPack,
+        staging: Option<StagingDir>,
+        notices: Vec<String>,
+    ) -> Result<PreparedUpdate> {
+        let server_root = &self.profile.server.root;
+        let scanned = OverlayEngine::new(self.profile.overlay.path.clone()).scan()?;
+        let ignore = load_ignore_rules(server_root)?;
         let reserved = ReservedPaths::for_profile(&self.profile);
 
         let mut plan = UpdatePlanner::new(FilePolicy::default_policy())
             .with_ignore(ignore.clone())
             .with_reserved(reserved.clone())
-            .build_plan_for_server(&state, &prepared, &overlay_files, &self.profile.server.root)?;
-        let loader = plan.requirements.as_ref().and_then(|requirements| {
-            let detected = detect_installed_loader(&self.profile.server.root);
-            loader_notice(requirements, detected.as_ref())
+            .build_plan_for_server(&state, &prepared, &scanned, server_root)?;
+        let overlay_files: Vec<OverlayFile> = split_ignored_overlay(&scanned, &ignore)
+            .0
+            .into_iter()
+            .cloned()
+            .collect();
+
+        let live_loader = detect_live_loader(server_root);
+        let pack_loader = detect_pack_loader(&prepared);
+        let wanted = plan.requirements.clone().or_else(|| {
+            let pack = pack_loader.as_ref()?;
+            Some(PackRequirements {
+                minecraft: None,
+                loader: Some(LoaderRequirement {
+                    kind: pack.kind,
+                    version: pack.version.clone()?,
+                }),
+            })
+        });
+        let loader = wanted.as_ref().and_then(|requirements| {
+            let live = live_loader.as_ref().map(LoaderReport::detected);
+            loader_notice(requirements, live.as_ref())
         });
         let duplicates = duplicate_mod_notices(
             &prepared,
@@ -465,15 +647,26 @@ impl Updater {
             &ignore,
             &reserved,
             &FilePolicy::default_policy(),
-            &self.profile.server.root,
+            server_root,
         )?;
+        plan.version_patches = self.preview_version_patches(&plan, &prepared, &overlay_files)?;
+        let patch_notices: Vec<PlanNotice> = plan
+            .version_patches
+            .iter()
+            .filter_map(|patch| {
+                Some(PlanNotice {
+                    path: Some(patch.path.clone()),
+                    ..PlanNotice::general(patch.warning()?)
+                })
+            })
+            .collect();
         plan.notices.extend(
-            [changed_notice, latest_notice]
+            notices
                 .into_iter()
-                .flatten()
                 .chain(duplicates)
                 .map(PlanNotice::general)
-                .chain(loader),
+                .chain(loader)
+                .chain(patch_notices),
         );
         Ok(PreparedUpdate {
             overlay_files,
@@ -484,7 +677,55 @@ impl Updater {
             state,
             staging,
             source,
+            live_loader,
+            pack_loader,
         })
+    }
+
+    /// What the profile's version patches do to each file, previewed against
+    /// the content the file has once the pack and the overlay are applied.
+    fn preview_version_patches(
+        &self,
+        plan: &UpdatePlan,
+        prepared: &PreparedPack,
+        overlay: &[OverlayFile],
+    ) -> Result<Vec<PatchPreview>> {
+        let patches = &self.profile.update.version_patches;
+        if patches.is_empty() {
+            return Ok(Vec::new());
+        }
+        let values = VersionValues::for_version(&prepared.version);
+        let server_root = &self.profile.server.root;
+        let mut previews = Vec::new();
+        for (path, group) in patches_by_path(patches) {
+            let key = rel_key(&path);
+            let written = plan
+                .additions
+                .iter()
+                .chain(plan.modifications.iter())
+                .find(|change| rel_key(&change.rel_path) == key);
+            let (base, content) = if overlay.iter().any(|f| rel_key(&f.rel_path) == key) {
+                (PatchBase::Overlay, None)
+            } else if plan.removals.iter().any(|c| rel_key(&c.rel_path) == key) {
+                (PatchBase::Missing, None)
+            } else if let Some(change) = written {
+                let source = change
+                    .source
+                    .as_deref()
+                    .ok_or_else(|| PackError::Other(format!("no staged source for '{key}'")))?;
+                let bytes = std::fs::read(source).map_err(|error| {
+                    PackError::io(format!("read staged '{}'", source.display()), error)
+                })?;
+                (PatchBase::Pack, Some(bytes))
+            } else {
+                match read_live_regular_file(server_root, &path)? {
+                    Some(bytes) => (PatchBase::Live, Some(bytes)),
+                    None => (PatchBase::Missing, None),
+                }
+            };
+            previews.push(preview(&path, base, content.as_deref(), &group, &values));
+        }
+        Ok(previews)
     }
 
     /// Prepares an adoption without touching the server: stages the given
@@ -583,12 +824,18 @@ impl Updater {
         let server_root = &self.profile.server.root;
 
         if !prepared.needs_state_commit() {
-            return Ok(UpdateOutcome {
-                upstream_writes: 0,
-                overlay_copied: 0,
-                snapshot: None,
-                committed: false,
-            });
+            return Ok(UpdateOutcome::default());
+        }
+
+        if let Some(file) = prepared
+            .overlay_files
+            .iter()
+            .find(|file| prepared.ignore.is_ignored(&file.rel_path))
+        {
+            return Err(PackError::Config(format!(
+                "refusing to apply the overlay file '{}': .packctlignore protects that path",
+                file.rel_path.display()
+            )));
         }
 
         if prepared.needs_force_sync() && !opts.force_sync {
@@ -606,7 +853,22 @@ impl Updater {
         self.check_unchanged_since_prepare(prepared)?;
 
         if plan.is_empty() {
-            return self.commit_state_only(prepared);
+            let outcome = self.commit_state_only(prepared)?;
+            return Ok(self.prune_after_commit(outcome));
+        }
+
+        if opts.no_lifecycle {
+            let status = self.controller.status().await?;
+            if status != ServerStatus::Stopped {
+                return Err(PackError::Blocked(format!(
+                    "--no-lifecycle needs the server stopped first, but it is {}; nothing was changed",
+                    if status == ServerStatus::Running {
+                        "running"
+                    } else {
+                        "in an unknown state"
+                    }
+                )));
+            }
         }
 
         let issues = validate(
@@ -620,7 +882,9 @@ impl Updater {
             return Err(validation_error(&issues));
         }
 
-        self.controller.stop().await?;
+        if !opts.no_lifecycle {
+            self.controller.stop().await?;
+        }
 
         // The plan was built while the server ran. Mods save data on
         // shutdown, so look again now that it stopped: a file that changed
@@ -628,6 +892,9 @@ impl Updater {
         if !opts.force_sync
             && let Err(error) = self.recheck_after_stop(prepared, opts)
         {
+            if opts.no_lifecycle {
+                return Err(error);
+            }
             return Err(self.start_after_refusal(error).await);
         }
 
@@ -645,6 +912,10 @@ impl Updater {
             )
             .map_err(|error| snapshot_context(&snapshot, error))?;
 
+        let (patched, patch_count) = self
+            .apply_version_patches(prepared)
+            .map_err(|error| snapshot_context(&snapshot, error))?;
+
         let issues = validate(
             &self.profile,
             Some(&prepared.prepared),
@@ -657,25 +928,77 @@ impl Updater {
             return Err(snapshot_context(&snapshot, validation_error(&issues)));
         }
 
-        self.controller
-            .start()
-            .await
-            .map_err(|error| snapshot_context(&snapshot, error))?;
+        if !opts.no_lifecycle {
+            self.controller
+                .start()
+                .await
+                .map_err(|error| snapshot_context(&snapshot, error))?;
+        }
 
         let new_state = InstalledState {
             last_successful_update: Some(Utc::now()),
-            ..prepared.next_state()
+            ..prepared.next_state_with(&patched)
         };
         StateStore::at(server_root)
             .and_then(|store| store.save(&new_state))
             .map_err(|error| snapshot_context(&snapshot, error))?;
 
-        Ok(UpdateOutcome {
+        Ok(self.prune_after_commit(UpdateOutcome {
             upstream_writes,
             overlay_copied,
+            patched: patch_count,
             snapshot: Some(snapshot),
             committed: true,
-        })
+            ..UpdateOutcome::default()
+        }))
+    }
+
+    /// Runs the profile's version patches on the server, after the pack and
+    /// the overlay were applied. Returns each patched file's final
+    /// `(path, sha256)` and how many files changed.
+    fn apply_version_patches(
+        &self,
+        prepared: &PreparedUpdate,
+    ) -> Result<(Vec<(String, String)>, usize)> {
+        let values = VersionValues::for_version(&prepared.prepared.version);
+        let server_root = &self.profile.server.root;
+        let groups = patches_by_path(&self.profile.update.version_patches);
+        let mut results = Vec::new();
+        let mut changed = 0;
+        for preview in &prepared.plan.version_patches {
+            if !matches!(preview.base, PatchBase::Pack | PatchBase::Live) {
+                continue;
+            }
+            let Some((_, group)) = groups.iter().find(|(path, _)| *path == preview.path) else {
+                continue;
+            };
+            let before = read_live_regular_file(server_root, &preview.path)?
+                .map(|bytes| crate::fs::hashing::sha256_bytes(&bytes));
+            if let Some(sha256) = apply_to_live(server_root, &preview.path, group, &values)? {
+                if before.as_deref() != Some(sha256.as_str()) {
+                    changed += 1;
+                }
+                results.push((rel_key(&preview.path), sha256));
+            }
+        }
+        Ok((results, changed))
+    }
+
+    /// Prunes snapshots beyond the profile's `max_snapshots` after a
+    /// committed update. A failure is reported on the outcome, not raised:
+    /// the update itself succeeded.
+    fn prune_after_commit(&self, mut outcome: UpdateOutcome) -> UpdateOutcome {
+        let Some(keep) = self.profile.update.max_snapshots else {
+            return outcome;
+        };
+        if !outcome.committed {
+            return outcome;
+        }
+        match prune_snapshots(&self.profile.server.root, keep) {
+            Ok(pruned) => outcome.pruned_snapshots = pruned,
+            Err(error) => outcome.prune_error = Some(error.to_string()),
+        }
+        outcome
     }
 
     /// Refuses to run a plan when `state.json` or `.packctlignore` changed
@@ -767,16 +1090,33 @@ impl Updater {
             .map_err(|error| snapshot_context(&snapshot, error))?;
 
         Ok(UpdateOutcome {
-            upstream_writes: 0,
-            overlay_copied: 0,
             snapshot: Some(snapshot),
             committed: true,
+            ..UpdateOutcome::default()
         })
     }
 }
 
 /// Relative path of the state file inside the server root.
-const STATE_REL_PATH: &str = ".packctl/state.json";
+pub(crate) const STATE_REL_PATH: &str = ".packctl/state.json";
+
+/// The content of the regular file at `root/rel`, or `None` when nothing is
+/// there. A symlink anywhere on the way, or a non-file, is refused.
+pub(crate) fn read_live_regular_file(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>> {
+    let path = crate::fs::paths::safe_join(root, rel)?;
+    crate::core::snapshot::reject_symlink_components(root, &path)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => std::fs::read(&path)
+            .map(Some)
+            .map_err(|error| PackError::io(format!("read '{}'", path.display()), error)),
+        Ok(_) => Err(PackError::Path {
+            message: format!("'{}' is not a regular file", rel.display()),
+            path: rel.to_path_buf(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(PackError::io(format!("stat '{}'", path.display()), error)),
+    }
+}
 
 /// Loads the `.packctlignore` rules from the server root, if present.
 ///
@@ -1042,6 +1382,12 @@ fn snapshot_before_mutation(plan: &UpdatePlan, server_root: &Path) -> Result<Sna
             .iter()
             .map(|change| change.rel_path.clone()),
     );
+    for patch in &plan.version_patches {
+        if matches!(patch.base, PatchBase::Pack | PatchBase::Live) && !tracked.contains(&patch.path)
+        {
+            tracked.push(patch.path.clone());
+        }
+    }
     tracked.push(PathBuf::from(STATE_REL_PATH));
 
     let tracked_strs: Vec<String> = tracked.iter().map(|rel| rel_key(rel)).collect();
@@ -1234,6 +1580,7 @@ mod tests {
                 files: Vec::new(),
                 requirements: None,
                 notices: Vec::new(),
+                artifact: None,
             })
         }
     }
@@ -1259,6 +1606,7 @@ mod tests {
                 }),
             },
             secrets: crate::config::profile::SecretsSection::default(),
+            update: crate::config::profile::UpdatePolicy::default(),
         }
     }
 
@@ -2028,6 +2376,7 @@ mod tests {
             .collect(),
             requirements: None,
             notices: Vec::new(),
+            artifact: None,
         };
         let overlay = vec![OverlayFile {
             rel_path: PathBuf::from("config/motd.conf"),
@@ -2191,6 +2540,7 @@ mod tests {
                 files: Vec::new(),
                 requirements: Some(notice_requirements()),
                 notices: vec!["Needs NeoForge".to_string()],
+                artifact: None,
             })
         }
     }
@@ -2392,6 +2742,7 @@ mod tests {
                 files: Vec::new(),
                 requirements: None,
                 notices: Vec::new(),
+                artifact: None,
             })
         }
     }

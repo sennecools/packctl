@@ -78,7 +78,11 @@ change matters, merge it into your overlay copy by hand, or delete the overlay c
 Mods write runtime data inside the pack's folders: a permission plugin keeps its database under `config/`, some mods
 write configs on first start, a panel may manage `jre/`. The sweep would remove those files on every update.
 `.packctlignore` in the server root lists paths packctl must never touch: they are neither removed nor replaced from
-the pack. The overlay still applies to an ignored path when it provides one.
+the pack, and the overlay is never applied to them either. An overlay copy of runtime data (say an old
+`luckperms-h2.mv.db`) would otherwise reset that data on every update; the plan warns about such overlay files,
+lists them as `overlay_ignored` under `preserved` in `plan --json`, and leaves the live file alone. Remove the overlay
+copy, or the rule if the overlay should win. The only edit packctl makes to an ignored file is a
+[version patch](configuration.md#version_patches) that names it.
 
 ```gitignore
 # Comments and blank lines are ignored.
@@ -93,6 +97,8 @@ config/*.bak                   # * and ? match within one path segment
 - `*` and `?` match within one segment, `**` matches zero or more segments.
 - A `#` at the start of a line, or after whitespace, starts a comment. A `#` inside a name (`mods/a#b.jar`) is part of
   the name.
+- Patterns are anchored at the server root, unlike `.gitignore`: `*.mv.db` matches only top-level files; use
+  `**/*.mv.db` for every depth.
 - Patterns are always relative to the server root: a leading `/` is dropped, so `/mods` means `mods`. `.` and `..`
   segments and empty segments (`config//a`) are rejected. Negation (`!`) is not supported.
 

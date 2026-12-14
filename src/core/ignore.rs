@@ -5,8 +5,8 @@
 //! and never updated from the upstream pack. This is the escape hatch for
 //! runtime data that mods write inside pack-owned folders — for example a
 //! permission plugin's storage — when the full-sweep model would otherwise
-//! reset it on every update. The overlay is still applied to ignored paths,
-//! since putting a file in the overlay is the user's explicit choice.
+//! reset it on every update. The overlay is never applied to ignored paths
+//! either, so a stale overlay copy cannot reset that data.
 //!
 //! Format (gitignore-flavoured, deliberately simpler):
 //!
