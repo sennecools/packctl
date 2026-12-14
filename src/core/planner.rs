@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::ignore::IgnoreRules;
+use crate::core::ignore::{IgnoreRules, PathGlobs};
 use crate::core::overlay::OverlayFile;
 use crate::core::ownership::FilePolicy;
 use crate::core::patches::{PatchOutcome, PatchPreview};
@@ -150,13 +150,15 @@ pub struct UpdatePlan {
     pub notices: Vec<PlanNotice>,
     /// The removals of files packctl never installed: paths that are neither
     /// recorded as upstream-managed nor owned by the overlay in the installed
-    /// state. A subset of `removals`, listed so they can be confirmed.
+    /// state, nor under the profile's `upstream_owned` trees. A subset of
+    /// `removals`, listed so they can be confirmed.
     #[serde(default)]
     pub unmanaged_removals: Vec<PathBuf>,
     /// The pack files that would overwrite a differing live file packctl
     /// has no record of writing, on a server it already manages (an admin
-    /// added that file by hand). A subset of `modifications`; a server with
-    /// no state at all is covered by the first-update guard instead.
+    /// added that file by hand), outside the profile's `upstream_owned`
+    /// trees. A subset of `modifications`; a server with no state at all is
+    /// covered by the first-update guard instead.
     #[serde(default)]
     pub unmanaged_overwrites: Vec<PathBuf>,
     /// What the target version needs from the server (Minecraft and loader
@@ -249,6 +251,7 @@ pub struct UpdatePlanner {
     pub policy: FilePolicy,
     pub ignore: IgnoreRules,
     pub reserved: ReservedPaths,
+    pub upstream_owned: PathGlobs,
 }
 
 impl UpdatePlanner {
@@ -257,6 +260,7 @@ impl UpdatePlanner {
             policy,
             ignore: IgnoreRules::default(),
             reserved: ReservedPaths::default_layout(),
+            upstream_owned: PathGlobs::default(),
         }
     }
 
@@ -264,6 +268,12 @@ impl UpdatePlanner {
     /// removed by the sweep and never updated from the upstream pack.
     pub fn with_ignore(mut self, ignore: IgnoreRules) -> Self {
         self.ignore = ignore;
+        self
+    }
+
+    /// Trees the pack owns outright: unrecorded files there never need `--force-sync`.
+    pub fn with_upstream_owned(mut self, upstream_owned: PathGlobs) -> Self {
+        self.upstream_owned = upstream_owned;
         self
     }
 
@@ -405,8 +415,9 @@ impl UpdatePlanner {
         // overlay (overlay wins, so it stays on disk and is re-applied). This
         // sweep applies to all files in those folders, regardless of prior
         // managed state, so the update converges exactly onto upstream +
-        // overlay. Removals of files packctl has no record of are listed in
-        // `unmanaged_removals` so they can be confirmed first.
+        // overlay. Removals of files packctl has no record of, outside the
+        // upstream-owned trees, are listed in `unmanaged_removals` so they can
+        // be confirmed first.
         for path in live {
             let rel = path.as_path();
             if self.policy.is_persistent(rel)
@@ -420,7 +431,7 @@ impl UpdatePlanner {
                 continue;
             }
             if !desired_files.contains_key(&key) {
-                if !was_installed_by_packctl(from, &key) {
+                if !was_installed_by_packctl(from, &key) && !self.upstream_owned.matches(rel) {
                     unmanaged_removals.push(PathBuf::from(&key));
                 }
                 removals.push(FileChange {
@@ -495,8 +506,12 @@ impl UpdatePlanner {
                                 // packctl never wrote was put there by hand
                                 // (say a config a hand-added mod generated).
                                 // An empty state is the first-update guard's
-                                // job instead.
-                                if !from.is_empty() && !was_installed_by_packctl(from, path) {
+                                // job instead, and upstream-owned trees are
+                                // the pack's to overwrite.
+                                if !from.is_empty()
+                                    && !was_installed_by_packctl(from, path)
+                                    && !self.upstream_owned.matches(rel)
+                                {
                                     unmanaged_overwrites.push(PathBuf::from(path));
                                 }
                                 modifications.push(change(ChangeKind::Replace));
@@ -912,7 +927,7 @@ fn conflict_notice(rel_path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::ignore::parse_rules;
+    use crate::core::ignore::{PathGlobs, parse_rules};
     use crate::core::state::ManagedFile;
     use crate::fs::hashing::sha256_bytes;
     use crate::providers::PackVersion;
@@ -2239,6 +2254,177 @@ mod tests {
             "the ignored live folder is reported: {:?}",
             plan.preserved
         );
+    }
+
+    /// A recorded server whose quest tree a mod rewrote, renamed and added to at runtime.
+    fn quest_tree_server(root: &Path) -> (InstalledState, PreparedPack, Vec<OverlayFile>) {
+        write(root, "mods/a.jar", b"jar-a");
+        write(
+            root,
+            "config/ftbquests/quests/chapters/a.snbt",
+            b"rewritten",
+        );
+        write(
+            root,
+            "config/ftbquests/quests/reward_tables/0c5d.snbt",
+            b"renamed",
+        );
+        write(
+            root,
+            "config/ftbquests/quests/chapters/b.snbt",
+            b"mod-written",
+        );
+        write(
+            root,
+            "config/ftbquests/quests/lang/en_us.snbt",
+            b"translated",
+        );
+        write(root, "config/ftbquests/quests/chapters/c.snbt", b"overlay");
+        let mut from = recorded_v1();
+        for (rel, data) in [
+            (
+                "config/ftbquests/quests/chapters/a.snbt",
+                b"pack-a".as_slice(),
+            ),
+            (
+                "config/ftbquests/quests/reward_tables/0C5D.snbt",
+                b"pack-reward",
+            ),
+        ] {
+            from.managed_files
+                .insert(rel.to_string(), fingerprint(data));
+        }
+        let desired = pack(
+            "2",
+            "id-2",
+            vec![
+                staged_bytes("mods/a.jar", b"jar-a"),
+                staged_bytes("config/ftbquests/quests/chapters/a.snbt", b"pack-a"),
+                staged_bytes("config/ftbquests/quests/chapters/b.snbt", b"pack-b"),
+                staged_bytes(
+                    "config/ftbquests/quests/reward_tables/0C5D.snbt",
+                    b"pack-reward",
+                ),
+            ],
+        );
+        let overlay = vec![overlay_bytes(
+            "config/ftbquests/quests/chapters/c.snbt",
+            b"overlay",
+        )];
+        (from, desired, overlay)
+    }
+
+    fn quest_planner(owned: &[&str]) -> UpdatePlanner {
+        let owned: Vec<String> = owned.iter().map(|glob| glob.to_string()).collect();
+        UpdatePlanner::new(FilePolicy::default_policy())
+            .with_ignore(parse_rules("config/ftbquests/quests/lang\n").unwrap())
+            .with_upstream_owned(PathGlobs::parse("upstream_owned", &owned).unwrap())
+    }
+
+    #[test]
+    fn runtime_rewrites_in_upstream_owned_trees_converge_without_force_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("server");
+        let (from, desired, overlay) = quest_tree_server(&root);
+
+        let blocked = quest_planner(&[])
+            .build_plan_for_server(&from, &desired, &overlay, &root)
+            .unwrap();
+        assert!(blocked.needs_force_sync(), "without upstream_owned");
+        assert_eq!(
+            blocked.unmanaged_removals,
+            vec![PathBuf::from(
+                "config/ftbquests/quests/reward_tables/0c5d.snbt"
+            )]
+        );
+        assert_eq!(
+            blocked.unmanaged_overwrites,
+            vec![PathBuf::from("config/ftbquests/quests/chapters/b.snbt")]
+        );
+
+        let plan = quest_planner(&["config/ftbquests/quests/**"])
+            .build_plan_for_server(&from, &desired, &overlay, &root)
+            .unwrap();
+        assert!(!plan.needs_force_sync(), "{plan:#?}");
+        assert!(plan.unmanaged_removals.is_empty() && plan.unmanaged_overwrites.is_empty());
+        assert_eq!(
+            rels(&plan.removals),
+            vec![PathBuf::from(
+                "config/ftbquests/quests/reward_tables/0c5d.snbt"
+            )],
+            "the renamed copy is cleaned up; ignored and overlay files stay"
+        );
+        assert_eq!(
+            rels(&plan.modifications),
+            vec![
+                PathBuf::from("config/ftbquests/quests/chapters/a.snbt"),
+                PathBuf::from("config/ftbquests/quests/chapters/b.snbt"),
+                PathBuf::from("config/ftbquests/quests/reward_tables/0C5D.snbt"),
+            ],
+            "the recorded pack name the mod renamed away is restored"
+        );
+        assert!(plan.additions.is_empty());
+        assert!(plan.preserved.contains(&PreservedPath {
+            path: PathBuf::from("config/ftbquests/quests/lang"),
+            reason: PreservedReason::Ignored,
+        }));
+        assert!(
+            !plan_paths(&plan).contains(&PathBuf::from("config/ftbquests/quests/lang/en_us.snbt"))
+        );
+        assert_eq!(
+            overlay_rels(&plan.overlay_changes),
+            vec![PathBuf::from("config/ftbquests/quests/chapters/c.snbt")]
+        );
+        assert!(
+            !plan.overlay_changes[0].pending,
+            "the overlay copy is already live"
+        );
+    }
+
+    #[test]
+    fn unmanaged_files_outside_upstream_owned_trees_still_need_force_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("server");
+        let (from, mut desired, overlay) = quest_tree_server(&root);
+        write(&root, "config/admin-added.toml", b"hand-made");
+        write(&root, "config/y-common.toml", b"tuned by the admin");
+        desired
+            .files
+            .push(staged_bytes("config/y-common.toml", b"pack default"));
+
+        let plan = quest_planner(&["config/ftbquests/quests/**"])
+            .build_plan_for_server(&from, &desired, &overlay, &root)
+            .unwrap();
+        assert!(plan.needs_force_sync());
+        assert_eq!(
+            plan.unmanaged_removals,
+            vec![PathBuf::from("config/admin-added.toml")]
+        );
+        assert_eq!(
+            plan.unmanaged_overwrites,
+            vec![PathBuf::from("config/y-common.toml")]
+        );
+    }
+
+    #[test]
+    fn packctlignore_wins_over_upstream_owned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("server");
+        let (from, desired, overlay) = quest_tree_server(&root);
+        let plan = UpdatePlanner::new(FilePolicy::default_policy())
+            .with_ignore(parse_rules("config/ftbquests/quests\n").unwrap())
+            .with_upstream_owned(
+                PathGlobs::parse("upstream_owned", &["config/ftbquests/**".to_string()]).unwrap(),
+            )
+            .build_plan_for_server(&from, &desired, &overlay, &root)
+            .unwrap();
+        assert!(
+            plan_paths(&plan)
+                .iter()
+                .all(|path| !path.starts_with("config/ftbquests/quests")),
+            "{plan:#?}"
+        );
+        assert!(!plan.needs_force_sync());
     }
 
     #[test]

@@ -5,13 +5,13 @@ use std::io::IsTerminal;
 use crate::cli::prompt::{dialoguer_error, require_tty};
 use crate::core::staged::remove_stage;
 use crate::core::updater::{
-    BLOCKED_FIRST_UPDATE, BLOCKED_FORCE_SYNC, BLOCKED_LOADER, BlockedReason, ExecuteOptions,
+    BLOCKED_FIRST_UPDATE, BLOCKED_FORCE_SYNC, BLOCKED_LOADER, ExecuteOptions, PreparedUpdate,
     UpdateOutcome, Updater,
 };
 use crate::error::{PackError, Result};
 use crate::providers::VersionSelector;
 
-/// Command-line switches for `packctl update`.
+/// Command-line switches for `packctl update` and `update --apply-staged`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UpdateFlags {
     /// Never prompt; fail where confirmation would be required.
@@ -21,16 +21,33 @@ pub struct UpdateFlags {
     /// Apply even when the plan deletes files packctl never installed or
     /// overwrites live files changed outside packctl.
     pub force_sync: bool,
+    /// Unattended runs: accept another or a newer mod loader.
+    pub allow_loader_change: bool,
+    /// The server is already stopped and something else starts it again.
+    pub no_lifecycle: bool,
+    /// Print the result as JSON; never prompts.
+    pub json: bool,
 }
 
-/// Prepares, previews, confirms, and applies an update for a server profile.
+/// Prepares, previews, confirms, and applies an update; `--json` runs it unattended.
 pub async fn run(server: Option<&str>, version: Option<&str>, flags: UpdateFlags) -> Result<()> {
     let profile = crate::config::profile::resolve_profile(server)?;
     let updater = Updater::from_profile(&profile)?;
 
-    let selector = select_version(&updater, version, flags.non_interactive).await?;
+    let non_interactive = flags.non_interactive || flags.json;
+    let selector = select_version(&updater, version, non_interactive).await?;
 
     let prepared = updater.prepare_update(&selector).await?;
+    if flags.json {
+        let target = &prepared.plan.to_version;
+        refuse_blocked(&prepared, flags, &format!("the update to {target}"))?;
+        let digest = crate::core::report::plan_digest(&profile, &prepared)?;
+        let outcome = updater
+            .execute(&prepared, &execute_options(server, flags))
+            .await?;
+        outln!("{}", outcome_json(&digest, target, &outcome)?);
+        return Ok(());
+    }
     out!(
         "{}",
         crate::cli::plan::render_plan(&profile, &prepared, server, flags.verbose)
@@ -45,7 +62,7 @@ pub async fn run(server: Option<&str>, version: Option<&str>, flags: UpdateFlags
         // The server already matches the target; only the record changes,
         // so there is nothing to confirm.
         updater
-            .execute(&prepared, &execute_options(server, false))
+            .execute(&prepared, &execute_options(server, flags))
             .await?;
         outln!("Recorded {}; no file changes.", prepared.plan.to_version);
         return Ok(());
@@ -80,48 +97,29 @@ pub async fn run(server: Option<&str>, version: Option<&str>, flags: UpdateFlags
         }
     }
 
+    let options = UpdateFlags {
+        force_sync,
+        ..flags
+    };
     let outcome = updater
-        .execute(&prepared, &execute_options(server, force_sync))
+        .execute(&prepared, &execute_options(server, options))
         .await?;
     out!("{}", success_summary(&outcome));
     Ok(())
 }
 
 /// The execute options for the server the user named.
-fn execute_options(server: Option<&str>, force_sync: bool) -> ExecuteOptions {
+fn execute_options(server: Option<&str>, flags: UpdateFlags) -> ExecuteOptions {
     ExecuteOptions {
-        force_sync,
+        force_sync: flags.force_sync,
         adopt_command: Some(crate::cli::adopt::adopt_command(server)),
-        no_lifecycle: false,
+        no_lifecycle: flags.no_lifecycle,
     }
 }
 
-/// Command-line switches for `packctl update --apply-staged`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StagedFlags {
-    /// Print the full file-level plan.
-    pub verbose: bool,
-    /// Apply even when the plan deletes or overwrites files packctl did not
-    /// write.
-    pub force_sync: bool,
-    /// Apply even when the target needs another or a newer mod loader.
-    pub allow_loader_change: bool,
-    /// The server is already stopped and something else starts it again.
-    pub no_lifecycle: bool,
-    /// Print the result as JSON.
-    pub json: bool,
-}
-
-/// Applies the plan `packctl plan --stage-only` kept under `digest`, without
-/// prompting. Refuses when the server, overlay, ignore rules or state
-/// changed since (exit 4), or when the plan is blocked and the matching
-/// switch was not given (exit 5).
-pub async fn run_staged(server: Option<&str>, digest: &str, flags: StagedFlags) -> Result<()> {
-    let profile = crate::config::profile::resolve_profile(server)?;
-    let updater = Updater::from_profile(&profile)?;
-    let prepared = updater.prepare_staged(digest)?;
-
-    let blocked: Vec<BlockedReason> = prepared
+/// Refuses an unattended update blocked for a reason no given switch lifts.
+fn refuse_blocked(prepared: &PreparedUpdate, flags: UpdateFlags, what: &str) -> Result<()> {
+    let blocked: Vec<String> = prepared
         .blocked_reasons()
         .into_iter()
         .filter(|reason| match reason.code.as_str() {
@@ -129,17 +127,26 @@ pub async fn run_staged(server: Option<&str>, digest: &str, flags: StagedFlags) 
             BLOCKED_LOADER => !flags.allow_loader_change,
             _ => true,
         })
+        .map(|reason| format!("  {}: {}", reason.code, reason.message))
         .collect();
-    if !blocked.is_empty() {
-        let reasons: Vec<String> = blocked
-            .iter()
-            .map(|reason| format!("  {}: {}", reason.code, reason.message))
-            .collect();
-        return Err(PackError::Blocked(format!(
-            "staged plan {digest} is blocked; nothing was changed:\n{}",
-            reasons.join("\n")
-        )));
+    if blocked.is_empty() {
+        return Ok(());
     }
+    Err(PackError::Blocked(format!(
+        "{what} is blocked; nothing was changed:\n{}",
+        blocked.join("\n")
+    )))
+}
+
+/// Applies the plan `packctl plan --stage-only` kept under `digest`, without
+/// prompting. Refuses when the server, overlay, ignore rules or state
+/// changed since (exit 4), or when the plan is blocked and the matching
+/// switch was not given (exit 5).
+pub async fn run_staged(server: Option<&str>, digest: &str, flags: UpdateFlags) -> Result<()> {
+    let profile = crate::config::profile::resolve_profile(server)?;
+    let updater = Updater::from_profile(&profile)?;
+    let prepared = updater.prepare_staged(digest)?;
+    refuse_blocked(&prepared, flags, &format!("staged plan {digest}"))?;
 
     if !flags.json {
         out!(
@@ -147,17 +154,15 @@ pub async fn run_staged(server: Option<&str>, digest: &str, flags: StagedFlags) 
             crate::cli::plan::render_plan(&profile, &prepared, server, flags.verbose)
         );
     }
-    let options = ExecuteOptions {
-        no_lifecycle: flags.no_lifecycle,
-        ..execute_options(server, flags.force_sync)
-    };
-    let outcome = updater.execute(&prepared, &options).await?;
+    let outcome = updater
+        .execute(&prepared, &execute_options(server, flags))
+        .await?;
     remove_stage(&profile.server.root, digest)?;
 
     if flags.json {
         outln!(
             "{}",
-            staged_outcome_json(digest, &prepared.plan.to_version, &outcome)?
+            outcome_json(digest, &prepared.plan.to_version, &outcome)?
         );
     } else if outcome.committed || outcome.snapshot.is_some() {
         out!("{}", success_summary(&outcome));
@@ -167,10 +172,10 @@ pub async fn run_staged(server: Option<&str>, digest: &str, flags: StagedFlags) 
     Ok(())
 }
 
-/// The `update --apply-staged --json` result.
-fn staged_outcome_json(digest: &str, target: &str, outcome: &UpdateOutcome) -> Result<String> {
+/// The `update --json` result, with or without `--apply-staged`.
+fn outcome_json(digest: &str, target: &str, outcome: &UpdateOutcome) -> Result<String> {
     #[derive(serde::Serialize)]
-    struct StagedOutcome<'a> {
+    struct Outcome<'a> {
         schema_version: u32,
         plan_digest: &'a str,
         target_version: &'a str,
@@ -182,7 +187,7 @@ fn staged_outcome_json(digest: &str, target: &str, outcome: &UpdateOutcome) -> R
         pruned_snapshots: &'a [std::path::PathBuf],
         prune_error: Option<&'a str>,
     }
-    serde_json::to_string_pretty(&StagedOutcome {
+    serde_json::to_string_pretty(&Outcome {
         schema_version: crate::core::report::PLAN_SCHEMA_VERSION,
         plan_digest: digest,
         target_version: target,

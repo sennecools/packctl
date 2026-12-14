@@ -399,6 +399,7 @@ packctl update -n                   # latest, no prompts (cron, CI)
 packctl update -n --force-sync      # first update of a server you chose not to adopt
 packctl update --apply-staged <plan_digest>             # apply a reviewed, staged plan
 packctl update --apply-staged <plan_digest> --no-lifecycle --json   # server stopped by someone else
+packctl update --to 8.2 --no-lifecycle --json           # the same, straight to a version
 ```
 
 `--apply-staged <plan_digest>` applies the plan `plan --stage-only` kept, without prompting and without downloading.
@@ -407,7 +408,10 @@ overlay, `.packctlignore`, `state.json` or the profile changed) it changes nothi
 `blocked_reasons` exits 5 unless `--force-sync` (for `force_sync_required` and `first_update_unmanaged`) or
 `--allow-loader-change` (for `loader_upgrade_required`) is given. With `--no-lifecycle` you guarantee the server is
 already stopped: packctl neither queries, stops nor starts it, so an AMP instance can stay up while only Minecraft is
-stopped. After a committed update, snapshots beyond `max_snapshots` are
+stopped. `--no-lifecycle` works the same without `--apply-staged`. `--json` makes any update unattended: it never
+prompts, refuses a blocked plan with exit 5 unless `--force-sync` or `--allow-loader-change` lifts it, and prints
+`{schema_version, plan_digest, target_version, committed, upstream_writes, overlay_copied, patched, snapshot,
+pruned_snapshots, prune_error}`. After a committed update, snapshots beyond `max_snapshots` are
 pruned. Exit codes: 0 done, 1 failure, 2 bad input or refusal, 3 validation failed, 4 drift, 5 blocked.
 
 Without a terminal, `update` refuses to run unless `-n` is given. It refuses a
@@ -415,7 +419,10 @@ plan that deletes or overwrites files packctl never installed, or writes an
 overlay file over a live file that changed outside packctl, until you keep them
 or pass `--force-sync`; on a server packctl has never recorded,
 [adopt](adopting.md) it first (see
-[the force-sync guard](safety.md#the-force-sync-guard)). Live edits to files
+[the force-sync guard](safety.md#the-force-sync-guard)). Files a mod rewrites
+or renames inside a tree the profile lists in
+[`upstream_owned`](configuration.md#upstream_owned) converge onto the pack
+without `--force-sync`. Live edits to files
 the pack installed are not protected: the update puts the pack's version back,
 so keep such edits in the overlay.
 
@@ -435,9 +442,9 @@ Options:
   -v, --verbose                Print the full file-level plan before applying
       --force-sync             Apply the plan even when it deletes or overwrites files packctl never installed, or writes overlay files over live files that changed outside packctl
       --apply-staged <DIGEST>  Apply the plan 'packctl plan --stage-only' kept under this digest, without prompting; refused when the server changed since
-      --allow-loader-change    With --apply-staged: apply even when the target needs another or a newer mod loader than the server runs
-      --no-lifecycle           With --apply-staged: the server is already stopped and something else starts it again; packctl neither queries, stops nor starts it
-  -j, --json                   With --apply-staged: print the result as JSON
+      --allow-loader-change    With --apply-staged or --json: apply even when the target needs another or a newer mod loader than the server runs
+      --no-lifecycle           The server is already stopped and something else starts it again; packctl neither queries, stops nor starts it
+  -j, --json                   Print the result as JSON; never prompts and refuses a blocked plan (exit 5) unless --force-sync or --allow-loader-change lifts it
   -h, --help                   Print help
 ```
 

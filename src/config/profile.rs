@@ -154,6 +154,8 @@ pub struct UpdatePolicy {
     pub max_snapshots: Option<usize>,
     /// `[[version_patches]]`, in profile order.
     pub version_patches: Vec<crate::core::patches::VersionPatch>,
+    /// `upstream_owned`: trees the pack owns outright (no `--force-sync` needed there).
+    pub upstream_owned: crate::core::ignore::PathGlobs,
 }
 
 /// A fully resolved server profile.
@@ -275,6 +277,8 @@ struct RawProfile {
     max_snapshots: Option<i64>,
     #[serde(default)]
     version_patches: Vec<RawVersionPatch>,
+    #[serde(default)]
+    upstream_owned: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,19 +292,24 @@ struct RawVersionPatch {
 /// Tables a misplaced top-level key would silently land in.
 const PROFILE_TABLES: &[&str] = &["server", "pack", "overlay", "controller", "secrets"];
 
-/// Parses profile TOML, refusing a `max_snapshots` written below a table
+/// Top-level keys that do nothing when written inside a table.
+const TOP_LEVEL_KEYS: &[&str] = &["max_snapshots", "upstream_owned"];
+
+/// Parses profile TOML, refusing a top-level setting written below a table
 /// header (TOML would put it inside that table, where it does nothing).
 fn parse_raw_profile(content: &str) -> Result<RawProfile> {
     let value: toml::Table =
         toml::from_str(content).map_err(|err| PackError::Parse(err.to_string()))?;
     for table in PROFILE_TABLES {
-        if value
-            .get(*table)
-            .and_then(toml::Value::as_table)
-            .is_some_and(|t| t.contains_key("max_snapshots"))
+        let Some(entries) = value.get(*table).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        if let Some(key) = TOP_LEVEL_KEYS
+            .iter()
+            .find(|key| entries.contains_key(**key))
         {
             return Err(PackError::Config(format!(
-                "'max_snapshots' is inside [{table}]; move it above the first [section] of the profile"
+                "'{key}' is inside [{table}]; move it above the first [section] of the profile"
             )));
         }
     }
@@ -658,6 +667,8 @@ impl RawProfile {
                 crate::core::patches::VersionPatch::new(&raw.path, &raw.pattern, &raw.replacement)
             })
             .collect::<Result<Vec<_>>>()?;
+        let upstream_owned =
+            crate::core::ignore::PathGlobs::parse("upstream_owned", &self.upstream_owned)?;
 
         Ok(ServerProfile {
             name,
@@ -669,6 +680,7 @@ impl RawProfile {
             update: UpdatePolicy {
                 max_snapshots,
                 version_patches,
+                upstream_owned,
             },
         })
     }
@@ -1367,6 +1379,31 @@ instance = "x"
 
         let plain = load_local_text("", "").unwrap();
         assert_eq!(plain.update, UpdatePolicy::default());
+    }
+
+    #[test]
+    fn upstream_owned_loads_and_is_validated() {
+        let profile =
+            load_local_text("upstream_owned = [\"config/ftbquests/quests/**\"]", "").unwrap();
+        let owned = &profile.update.upstream_owned;
+        assert!(owned.matches(Path::new("config/ftbquests/quests/chapters/a.snbt")));
+        assert!(!owned.matches(Path::new("config/ftbquests/client.snbt")));
+        assert!(
+            load_local_text("", "")
+                .unwrap()
+                .update
+                .upstream_owned
+                .is_empty()
+        );
+
+        let error = |head: &str, tail: &str| load_local_text(head, tail).unwrap_err().to_string();
+        assert!(error("upstream_owned = [\"../x\"]", "").contains("upstream_owned"));
+        assert!(error("upstream_owned = [\"\"]", "").contains("upstream_owned"));
+        assert!(error("upstream_owned = \"config\"", "").contains("upstream_owned"));
+        assert!(
+            error("", "upstream_owned = [\"config\"]\n")
+                .contains("'upstream_owned' is inside [controller]")
+        );
     }
 
     #[test]

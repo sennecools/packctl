@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`upstream_owned`** in a profile: globs (`.packctlignore` syntax) for trees
+  the pack owns outright, such as `config/ftbquests/quests/**`. Files a mod
+  rewrites, renames or adds there at runtime converge onto the target version
+  without `force_sync_required`; `.packctlignore` and the overlay still win.
+- **`update --to … --no-lifecycle --json`**: `--no-lifecycle` and `--json`
+  (and, with `--json`, `--allow-loader-change`) no longer need `--apply-staged`.
+  `--json` runs the update unattended and refuses a blocked plan with exit 5.
+
 - **Staged plans.** `packctl plan --stage-only` keeps the prepared pack under
   `.packctl/staged/<plan_digest>/`; `packctl update --apply-staged <digest>`
   applies exactly that plan later, after re-hashing the stage and re-planning

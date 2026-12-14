@@ -44,15 +44,54 @@ impl IgnoreRules {
     /// True when `rel` matches any rule and must not be touched by the pack
     /// side of an update.
     pub fn is_ignored(&self, rel: &Path) -> bool {
-        if self.patterns.is_empty() {
-            return false;
-        }
-        let key = rel.to_string_lossy().replace('\\', "/");
-        let segments: Vec<&str> = key.split('/').collect();
-        self.patterns
-            .iter()
-            .any(|pattern| pattern.matches_prefix(&segments))
+        matches_any(&self.patterns, rel)
     }
+}
+
+/// Profile path globs in `.packctlignore` syntax (such as `upstream_owned`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathGlobs {
+    patterns: Vec<Pattern>,
+}
+
+impl PathGlobs {
+    /// Compiles `globs`; `key` names the profile setting in errors.
+    pub fn parse(key: &str, globs: &[String]) -> Result<Self> {
+        let patterns = globs
+            .iter()
+            .map(|glob| {
+                let text = glob.trim();
+                if text.is_empty() || text.contains('#') {
+                    return Err(format!("'{glob}' is empty or holds a comment"));
+                }
+                parse_pattern(text)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|reason| PackError::Config(format!("invalid '{key}' entry: {reason}")))?;
+        Ok(PathGlobs { patterns })
+    }
+
+    /// True when there are no globs.
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    /// True when `rel` (relative to the server root) matches a glob.
+    pub fn matches(&self, rel: &Path) -> bool {
+        matches_any(&self.patterns, rel)
+    }
+}
+
+/// True when any of `patterns` matches `rel` or a directory above it.
+fn matches_any(patterns: &[Pattern], rel: &Path) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let key = rel.to_string_lossy().replace('\\', "/");
+    let segments: Vec<&str> = key.split('/').collect();
+    patterns
+        .iter()
+        .any(|pattern| pattern.matches_prefix(&segments))
 }
 
 /// One compiled rule.
@@ -297,36 +336,33 @@ pub fn parse_rules(content: &str) -> Result<IgnoreRules> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('!') {
-            return Err(PackError::Config(format!(
-                "invalid .packctlignore line {}: negation (!) is not supported",
+        let pattern = parse_pattern(line).map_err(|reason| {
+            PackError::Config(format!(
+                "invalid .packctlignore line {}: {reason}",
                 index + 1
-            )));
-        }
-        let trimmed = line.trim_matches('/');
-        let mut segments = Vec::new();
-        for part in trimmed.split('/') {
-            if part.is_empty() {
-                return Err(PackError::Config(format!(
-                    "invalid .packctlignore line {}: empty path segment",
-                    index + 1
-                )));
-            }
-            if part == "." || part == ".." {
-                return Err(PackError::Config(format!(
-                    "invalid .packctlignore line {}: unsafe path component '{part}'",
-                    index + 1
-                )));
-            }
-            segments.push(if part == "**" {
-                None
-            } else {
-                Some(part.to_string())
-            });
-        }
-        patterns.push(Pattern { segments });
+            ))
+        })?;
+        patterns.push(pattern);
     }
     Ok(IgnoreRules { patterns })
+}
+
+/// Compiles one rule, refusing negation, empty segments and `.`/`..`.
+fn parse_pattern(text: &str) -> std::result::Result<Pattern, String> {
+    if text.starts_with('!') {
+        return Err("negation (!) is not supported".to_string());
+    }
+    let mut segments = Vec::new();
+    for part in text.trim_matches('/').split('/') {
+        if part.is_empty() {
+            return Err("empty path segment".to_string());
+        }
+        if part == "." || part == ".." {
+            return Err(format!("unsafe path component '{part}'"));
+        }
+        segments.push((part != "**").then(|| part.to_string()));
+    }
+    Ok(Pattern { segments })
 }
 
 #[cfg(test)]
@@ -412,6 +448,34 @@ mod tests {
             parse_rules("/abs/path\n").is_ok(),
             "leading slash is allowed"
         );
+    }
+
+    fn globs(list: &[&str]) -> Result<PathGlobs> {
+        let owned: Vec<String> = list.iter().map(|glob| glob.to_string()).collect();
+        PathGlobs::parse("upstream_owned", &owned)
+    }
+
+    #[test]
+    fn path_globs_match_a_tree_with_ignore_syntax() {
+        let owned = globs(&["config/ftbquests/quests/**", "/kubejs/*.js/"]).unwrap();
+        assert!(owned.matches(Path::new("config/ftbquests/quests")));
+        assert!(owned.matches(Path::new(
+            "config/ftbquests/quests/reward_tables/0c5dda99ee8027d3.snbt"
+        )));
+        assert!(owned.matches(Path::new("kubejs/startup.js")));
+        assert!(!owned.matches(Path::new("config/ftbquests/client.snbt")));
+        assert!(!owned.matches(Path::new("config/ftbquests/questsx/a.snbt")));
+        assert!(!owned.matches(Path::new("kubejs/startup.ts")));
+        assert!(globs(&[]).unwrap().is_empty());
+        assert!(!globs(&[]).unwrap().matches(Path::new("config")));
+    }
+
+    #[test]
+    fn path_globs_reject_unsafe_or_meaningless_entries() {
+        for bad in ["", "   ", "/", "!config", "../x", "a//b", "a/./b", "a # b"] {
+            let error = globs(&[bad]).unwrap_err().to_string();
+            assert!(error.contains("upstream_owned"), "{bad:?}: {error}");
+        }
     }
 
     #[test]

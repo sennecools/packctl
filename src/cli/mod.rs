@@ -19,7 +19,7 @@ pub mod versions;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::config::profile::{ControllerKind, ProviderKind};
 use crate::core::adopt::{ExtraConfigPolicy, ModifiedPolicy};
@@ -259,6 +259,7 @@ pub enum Command {
         stage_only: bool,
     },
     /// Apply an update
+    #[command(group = ArgGroup::new("unattended").args(["apply_staged", "json"]).multiple(true))]
     Update {
         #[arg(help = SERVER_HELP)]
         server: Option<String>,
@@ -283,16 +284,17 @@ pub enum Command {
         /// without prompting; refused when the server changed since
         #[arg(long, value_name = "DIGEST", conflicts_with_all = ["version", "to"])]
         apply_staged: Option<String>,
-        /// With --apply-staged: apply even when the target needs another or
-        /// a newer mod loader than the server runs
-        #[arg(long, requires = "apply_staged")]
+        /// With --apply-staged or --json: apply even when the target needs
+        /// another or a newer mod loader than the server runs
+        #[arg(long, requires = "unattended")]
         allow_loader_change: bool,
-        /// With --apply-staged: the server is already stopped and something
-        /// else starts it again; packctl neither queries, stops nor starts it
-        #[arg(long, requires = "apply_staged")]
+        /// The server is already stopped and something else starts it again;
+        /// packctl neither queries, stops nor starts it
+        #[arg(long)]
         no_lifecycle: bool,
-        /// With --apply-staged: print the result as JSON
-        #[arg(long, short = 'j', requires = "apply_staged")]
+        /// Print the result as JSON; never prompts and refuses a blocked plan
+        /// (exit 5) unless --force-sync or --allow-loader-change lifts it
+        #[arg(long, short = 'j')]
         json: bool,
     },
     /// Roll back to the previous successful version
@@ -449,34 +451,20 @@ pub async fn run() -> Result<()> {
             allow_loader_change,
             no_lifecycle,
             json,
-        } => match apply_staged {
-            Some(digest) => {
-                update::run_staged(
-                    server.as_deref(),
-                    &digest,
-                    update::StagedFlags {
-                        verbose,
-                        force_sync,
-                        allow_loader_change,
-                        no_lifecycle,
-                        json,
-                    },
-                )
-                .await
+        } => {
+            let flags = update::UpdateFlags {
+                non_interactive,
+                verbose,
+                force_sync,
+                allow_loader_change,
+                no_lifecycle,
+                json,
+            };
+            match apply_staged {
+                Some(digest) => update::run_staged(server.as_deref(), &digest, flags).await,
+                None => update::run(server.as_deref(), to.or(version).as_deref(), flags).await,
             }
-            None => {
-                update::run(
-                    server.as_deref(),
-                    to.or(version).as_deref(),
-                    update::UpdateFlags {
-                        non_interactive,
-                        verbose,
-                        force_sync,
-                    },
-                )
-                .await
-            }
-        },
+        }
         Command::Rollback {
             server,
             no_lifecycle,
@@ -597,14 +585,42 @@ mod tests {
     }
 
     #[test]
-    fn staged_only_switches_need_apply_staged() {
-        for flag in ["--no-lifecycle", "--allow-loader-change", "--json"] {
-            assert_eq!(
-                parse_error(&["packctl", "update", flag]),
-                ErrorKind::MissingRequiredArgument,
-                "{flag}"
-            );
-        }
+    fn update_to_accepts_no_lifecycle_and_json() {
+        let Command::Update {
+            to,
+            no_lifecycle,
+            json,
+            allow_loader_change,
+            non_interactive,
+            ..
+        } = parse(&[
+            "packctl",
+            "update",
+            "--to",
+            "1.2.0",
+            "--no-lifecycle",
+            "--json",
+            "--allow-loader-change",
+        ])
+        else {
+            panic!("expected the update command");
+        };
+        assert_eq!(to.as_deref(), Some("1.2.0"));
+        assert!(no_lifecycle && json && allow_loader_change && !non_interactive);
+        let Command::Update { no_lifecycle, .. } =
+            parse(&["packctl", "update", "--to", "1.2.0", "--no-lifecycle", "-n"])
+        else {
+            panic!("expected the update command");
+        };
+        assert!(no_lifecycle);
+    }
+
+    #[test]
+    fn allow_loader_change_needs_an_unattended_update() {
+        assert_eq!(
+            parse_error(&["packctl", "update", "--to", "1.0", "--allow-loader-change"]),
+            ErrorKind::MissingRequiredArgument
+        );
         assert_eq!(
             parse_error(&["packctl", "update", "--apply-staged", "abc", "--to", "1.0"]),
             ErrorKind::ArgumentConflict

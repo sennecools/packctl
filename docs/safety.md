@@ -106,6 +106,10 @@ packctl never installed that would be deleted or overwritten and the live files 
 first (copy files into the overlay, add `.packctlignore` rules, or copy a live edit over the overlay file), or pass
 `--force-sync` to converge onto the pack anyway.
 
+Trees the profile lists in [`upstream_owned`](configuration.md#upstream_owned) are exempt from the first two cases:
+the pack owns them outright, so files a mod renamed or added there are removed and files it rewrote are replaced
+without `--force-sync`. `.packctlignore` rules and the overlay still win inside those trees.
+
 The guard is in packctl's core, not just the CLI, so it protects every caller.
 
 ## When an update fails

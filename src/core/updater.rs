@@ -613,10 +613,12 @@ impl Updater {
         let ignore = load_ignore_rules(server_root)?;
         let reserved = ReservedPaths::for_profile(&self.profile);
 
-        let mut plan = UpdatePlanner::new(FilePolicy::default_policy())
-            .with_ignore(ignore.clone())
-            .with_reserved(reserved.clone())
-            .build_plan_for_server(&state, &prepared, &scanned, server_root)?;
+        let mut plan = self.planner(&ignore, &reserved).build_plan_for_server(
+            &state,
+            &prepared,
+            &scanned,
+            server_root,
+        )?;
         let overlay_files: Vec<OverlayFile> = split_ignored_overlay(&scanned, &ignore)
             .0
             .into_iter()
@@ -1004,13 +1006,20 @@ impl Updater {
         Ok(())
     }
 
+    /// The planner for this profile's `upstream_owned` trees and the given rules.
+    fn planner(&self, ignore: &IgnoreRules, reserved: &ReservedPaths) -> UpdatePlanner {
+        UpdatePlanner::new(FilePolicy::default_policy())
+            .with_ignore(ignore.clone())
+            .with_reserved(reserved.clone())
+            .with_upstream_owned(self.profile.update.upstream_owned.clone())
+    }
+
     /// Plans again against the stopped server and refuses when the plan now
     /// deletes or overwrites something it may only touch with
     /// `--force-sync` (see [`PreparedUpdate::needs_force_sync`]).
     fn recheck_after_stop(&self, prepared: &PreparedUpdate, opts: &ExecuteOptions) -> Result<()> {
-        let plan = UpdatePlanner::new(FilePolicy::default_policy())
-            .with_ignore(prepared.ignore.clone())
-            .with_reserved(prepared.reserved.clone())
+        let plan = self
+            .planner(&prepared.ignore, &prepared.reserved)
             .build_plan_for_server(
                 &prepared.state,
                 &prepared.prepared,

@@ -42,6 +42,7 @@ Relative paths in a profile resolve against the folder that holds the profile fi
 | --- | --- | --- |
 | `name` | no | Display name. Defaults to the file name for global profiles. |
 | `max_snapshots` | no | Keep at most this many rollback snapshots (at least 1); older ones are pruned after each successful update. Without it every snapshot is kept. Write it above the first `[section]`, or TOML puts it inside that section (packctl refuses that). |
+| `upstream_owned` | no | A list of [path globs](#upstream_owned) for trees the pack owns outright, such as a quest book a mod rewrites at runtime. Default: none. Write it above the first `[section]`, like `max_snapshots`. |
 
 ### `[server]`
 
@@ -116,6 +117,29 @@ replacement = "ATM10 v{version}"
 - A patch that matches nothing, or whose file does not exist, is a plan warning, not an error.
 - `plan` lists every patched file, `plan --json` has them under `version_patches`, the rollback snapshot covers them,
   and a patched pack file stays accepted, so the next plan does not restore it.
+
+### `upstream_owned`
+
+Some mods rewrite files the pack ships while the server runs: FTB Quests, for example, reformats and renames the
+files under `config/ftbquests/quests/`. packctl never wrote those renamed or extra files, so without this setting
+the [force-sync guard](safety.md#the-force-sync-guard) refuses every update that would clean them up. Listing the
+tree as upstream-owned tells packctl that the pack is the only source of truth there:
+
+```toml
+upstream_owned = ["config/ftbquests/quests/**"]
+```
+
+- Inside a matched tree, the update writes the target version's files over whatever the mod left (also over a file
+  packctl did not write) and removes every file the target version does not ship, without `--force-sync`.
+- `.packctlignore` still wins: an ignored path inside the tree is never touched. So does the overlay: an overlay file
+  is still applied, kept, and guarded against live drift.
+- Persistent data and packctl's reserved paths are never touched, whatever the globs say.
+- Outside the matched trees nothing changes: a file packctl never installed still needs `--force-sync`. The
+  first-update guard of a server packctl has no record of still applies too; [adopt](adopting.md) it first.
+
+The globs use `.packctlignore` syntax, relative to the server root: `*` and `?` match within one path segment, `**`
+matches any number of segments, and a glob that names a folder covers everything beneath it. Empty entries,
+negation (`!`), `.`/`..` components and empty segments are refused when the profile loads.
 
 ## Controller
 

@@ -391,7 +391,7 @@ Example profiles: [CurseForge](examples/atm10.toml), [Modrinth](examples/modrint
 - **Commit last.** The new version is recorded only after files, overlay, validation and start all succeeded.
 - **Scoped removals.** Only files inside the pack's folders (or files packctl installed from an earlier pack version) can be removed, never persistent data, overlay files or ignored paths.
 - **Hostile packs are contained.** Archive, index and overlay paths with `..`, absolute parts or NUL bytes are rejected, and symlinks are not followed.
-- **Force-sync guard.** An update that would delete or overwrite a file packctl never installed, or write an overlay file over a live file that changed outside packctl, is refused until you keep those files (overlay, `.packctlignore`, or `packctl adopt` for a server packctl has never recorded) or pass `--force-sync`. Live edits to files the pack installed are not protected: an update puts the pack's version back, so keep such edits in the overlay.
+- **Force-sync guard.** An update that would delete or overwrite a file packctl never installed, or write an overlay file over a live file that changed outside packctl, is refused until you keep those files (overlay, `.packctlignore`, or `packctl adopt` for a server packctl has never recorded) or pass `--force-sync`. Trees a mod rewrites at runtime (an FTB Quests book) can be marked `upstream_owned` in the profile so they converge onto the pack without it. Live edits to files the pack installed are not protected: an update puts the pack's version back, so keep such edits in the overlay.
 
 More, and how to recover from a failed update, in [docs/safety.md](docs/safety.md).
 

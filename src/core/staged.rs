@@ -732,6 +732,151 @@ mod tests {
         assert_eq!(read(&fx.root, "mods/upstream.jar"), "UP");
     }
 
+    fn quest_provider() -> FakeProvider {
+        FakeProvider::new(&[
+            (
+                "id-2",
+                "2.0",
+                &[
+                    ("mods/quests.jar", b"Q".as_slice()),
+                    ("config/ftbquests/quests/chapters/a.snbt", b"A2".as_slice()),
+                    (
+                        "config/ftbquests/quests/reward_tables/0C5D.snbt",
+                        b"R".as_slice(),
+                    ),
+                ],
+            ),
+            (
+                "id-1",
+                "1.0",
+                &[
+                    ("mods/quests.jar", b"Q".as_slice()),
+                    ("config/ftbquests/quests/chapters/a.snbt", b"A1".as_slice()),
+                    (
+                        "config/ftbquests/quests/reward_tables/0C5D.snbt",
+                        b"R".as_slice(),
+                    ),
+                ],
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn upstream_owned_tree_converges_without_force_sync() {
+        let fx = fixture();
+        let controller = FakeController::new();
+        let owned = |profile: &mut crate::config::profile::ServerProfile| {
+            profile.update.upstream_owned = crate::core::ignore::PathGlobs::parse(
+                "upstream_owned",
+                &["config/ftbquests/quests/**".to_string()],
+            )
+            .unwrap();
+        };
+        let updater = updater(&fx, quest_provider(), &controller, owned);
+        let v1 = updater
+            .prepare_update(&VersionSelector::Query("1.0".to_string()))
+            .await
+            .unwrap();
+        updater
+            .execute(&v1, &ExecuteOptions::default())
+            .await
+            .unwrap();
+
+        // The mod renames, rewrites and adds quest files at runtime.
+        let quests = fx.root.join("config/ftbquests/quests");
+        std::fs::rename(
+            quests.join("reward_tables/0C5D.snbt"),
+            quests.join("reward_tables/0c5d.snbt"),
+        )
+        .unwrap();
+        write_files(
+            &fx.root,
+            &[
+                (
+                    "config/ftbquests/quests/chapters/a.snbt",
+                    b"A1 rewritten".as_slice(),
+                ),
+                (
+                    "config/ftbquests/quests/chapters/extra.snbt",
+                    b"mod-made".as_slice(),
+                ),
+                (
+                    "config/ftbquests/quests/lang/en_us.snbt",
+                    b"translated".as_slice(),
+                ),
+                (
+                    ".packctlignore",
+                    b"config/ftbquests/quests/lang\n".as_slice(),
+                ),
+            ],
+        );
+
+        let plain = updater_without_owned(&fx, &controller);
+        let blocked = plain
+            .prepare_update(&VersionSelector::Latest)
+            .await
+            .unwrap();
+        assert!(blocked.needs_force_sync(), "without upstream_owned");
+
+        let prepared = updater
+            .prepare_update(&VersionSelector::Latest)
+            .await
+            .unwrap();
+        assert!(!prepared.needs_force_sync(), "{:#?}", prepared.plan);
+        assert!(prepared.blocked_reasons().is_empty());
+        let options = ExecuteOptions {
+            no_lifecycle: true,
+            ..ExecuteOptions::default()
+        };
+        let before_stop = controller.log().len();
+        assert!(
+            updater
+                .execute(&prepared, &options)
+                .await
+                .unwrap()
+                .committed
+        );
+        assert_eq!(controller.log().len(), before_stop, "--no-lifecycle");
+
+        assert_eq!(
+            read(&fx.root, "config/ftbquests/quests/chapters/a.snbt"),
+            "A2"
+        );
+        assert_eq!(
+            read(&fx.root, "config/ftbquests/quests/reward_tables/0C5D.snbt"),
+            "R"
+        );
+        assert_eq!(
+            read(&fx.root, "config/ftbquests/quests/lang/en_us.snbt"),
+            "translated"
+        );
+        assert!(!quests.join("reward_tables/0c5d.snbt").exists());
+        assert!(!quests.join("chapters/extra.snbt").exists());
+        let again = updater
+            .prepare_update(&VersionSelector::Latest)
+            .await
+            .unwrap();
+        assert!(!again.needs_state_commit(), "{:#?}", again.plan);
+
+        // A hand-made file outside the upstream-owned tree still blocks.
+        write_files(&fx.root, &[("config/admin.toml", b"mine".as_slice())]);
+        let outside = updater
+            .prepare_update(&VersionSelector::Latest)
+            .await
+            .unwrap();
+        assert_eq!(
+            outside.plan.unmanaged_removals,
+            vec![PathBuf::from("config/admin.toml")]
+        );
+        assert_eq!(outside.blocked_reasons()[0].code, "force_sync_required");
+        assert!(updater.execute(&outside, &options).await.is_err());
+        assert_eq!(read(&fx.root, "config/admin.toml"), "mine");
+    }
+
+    fn updater_without_owned(fx: &Fixture, controller: &FakeController) -> Updater {
+        updater(fx, quest_provider(), controller, |_| {})
+    }
+
     fn loader_provider(version: &str) -> FakeProvider {
         let variables = format!("MODLOADER=NeoForge\nMODLOADER_VERSION={version}\n");
         FakeProvider {
