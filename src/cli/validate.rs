@@ -30,7 +30,7 @@ pub async fn run(server: Option<&str>) -> Result<()> {
     issues.extend(provider_issue(&profile));
 
     let overlay_files = OverlayEngine::new(profile.overlay.path.clone()).scan()?;
-    let env_issues = validate(&profile, None, &overlay_files, controller.as_ref()).await?;
+    let env_issues = validate(&profile, None, &overlay_files, Some(controller.as_ref())).await?;
     issues.extend(env_issues);
 
     print_issues(&issues);

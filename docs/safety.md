@@ -140,7 +140,7 @@ Snapshot: /tmp/packctl-demo/server/.packctl/snapshots/2026-11-18T18-15-33Z-1
 `rollback` stops the server, restores every file the snapshot holds, removes the files the failed change added,
 restores `state.json` and starts the server. Each rollback steps back one change, so running it again undoes the
 change before that (an update, or an [adoption](adopting.md#undoing-an-adoption)). A snapshot that was rolled back is
-never restored twice.
+never restored twice. If something else stops and starts the server, `rollback --no-lifecycle` only restores.
 
 Snapshots are kept until you delete them from `.packctl/snapshots/`. They hold only the files a change touched, so
 they stay small.

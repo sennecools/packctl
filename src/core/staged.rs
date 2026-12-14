@@ -711,36 +711,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_lifecycle_needs_a_stopped_server_and_never_stops_or_starts_it() {
+    async fn no_lifecycle_trusts_the_caller_and_never_touches_the_controller() {
         let fx = fixture();
+        // An orchestrator stopped only the game process, so the instance still reports running.
+        let controller = FakeController::new();
+        let updater = updater(&fx, FakeProvider::single(), &controller, |_| {});
+        let prepared = updater
+            .prepare_update(&VersionSelector::Latest)
+            .await
+            .unwrap();
         let options = ExecuteOptions {
             no_lifecycle: true,
             ..ExecuteOptions::default()
         };
-
-        let running = FakeController::new();
-        let updater_running = updater(&fx, FakeProvider::single(), &running, |_| {});
-        let prepared = updater_running
-            .prepare_update(&VersionSelector::Latest)
-            .await
-            .unwrap();
-        let error = updater_running
-            .execute(&prepared, &options)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, PackError::Blocked(_)), "{error}");
-        assert!(!fx.root.join("mods").exists());
-
-        let stopped = FakeController::stopped();
-        let updater_stopped = updater(&fx, FakeProvider::single(), &stopped, |_| {});
-        let prepared = updater_stopped
-            .prepare_update(&VersionSelector::Latest)
-            .await
-            .unwrap();
-        let outcome = updater_stopped.execute(&prepared, &options).await.unwrap();
+        let outcome = updater.execute(&prepared, &options).await.unwrap();
         assert!(outcome.committed);
-        assert!(stopped.log().is_empty());
-        assert_eq!(stopped.status_value(), ServerStatus::Stopped);
+        assert_eq!(controller.status_queries(), 0);
+        assert!(controller.log().is_empty());
+        assert_eq!(controller.status_value(), ServerStatus::Running);
         assert_eq!(read(&fx.root, "mods/upstream.jar"), "UP");
     }
 

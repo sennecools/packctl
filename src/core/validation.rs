@@ -68,12 +68,12 @@ pub(crate) fn parse_df_available(output: &str) -> Option<u64> {
 ///
 /// `prepared` is the staged upstream pack when one was constructed; disk-space
 /// checking is only meaningful then. `overlay_files` is accepted for API
-/// symmetry with the executor. `controller` must be reachable for the update.
+/// symmetry with the executor. `controller` is probed when given; `None` when the caller runs it.
 pub async fn validate(
     profile: &ServerProfile,
     prepared: Option<&PreparedPack>,
     overlay_files: &[OverlayFile],
-    controller: &dyn ServerController,
+    controller: Option<&dyn ServerController>,
 ) -> Result<Vec<ValidationIssue>> {
     let _ = overlay_files;
     let mut issues = Vec::new();
@@ -124,9 +124,10 @@ pub async fn validate(
         check_disk_space(root, prepared, &mut issues);
     }
 
-    match controller.status().await {
-        Ok(_) => {}
-        Err(err) => issues.push(error_issue(format!("controller is not usable: {err}"))),
+    if let Some(controller) = controller
+        && let Err(err) = controller.status().await
+    {
+        issues.push(error_issue(format!("controller is not usable: {err}")));
     }
 
     Ok(issues)
@@ -300,7 +301,9 @@ mod tests {
         let missing = tmp.path().join("no-such-server");
         let profile = profile(&missing, &tmp.path().join("overlay"));
 
-        let issues = validate(&profile, None, &[], &OkController).await.unwrap();
+        let issues = validate(&profile, None, &[], Some(&OkController))
+            .await
+            .unwrap();
 
         assert!(has_errors(&issues));
         assert!(
@@ -321,7 +324,9 @@ mod tests {
         std::fs::create_dir_all(&overlay).unwrap();
 
         let profile = profile(&root, &overlay);
-        let issues = validate(&profile, None, &[], &OkController).await.unwrap();
+        let issues = validate(&profile, None, &[], Some(&OkController))
+            .await
+            .unwrap();
 
         assert!(issues.is_empty(), "issues: {issues:#?}");
     }
@@ -344,7 +349,7 @@ mod tests {
         std::fs::create_dir_all(&overlay).unwrap();
 
         let profile = profile(&root, &overlay);
-        let issues = validate(&profile, None, &[], &UnknownController)
+        let issues = validate(&profile, None, &[], Some(&UnknownController))
             .await
             .unwrap();
 
@@ -383,7 +388,7 @@ mod tests {
         std::fs::create_dir_all(&overlay).unwrap();
 
         let profile = profile(&root, &overlay);
-        let issues = validate(&profile, None, &[], &FailingController)
+        let issues = validate(&profile, None, &[], Some(&FailingController))
             .await
             .unwrap();
 
@@ -404,7 +409,7 @@ mod tests {
         let overlay = tmp.path().join("missing-overlay");
 
         let profile = profile(&root, &overlay);
-        let issues = validate(&profile, None, &[], &FailingController)
+        let issues = validate(&profile, None, &[], Some(&FailingController))
             .await
             .unwrap();
 
@@ -440,7 +445,7 @@ mod tests {
         };
 
         let profile = profile(&root, &overlay);
-        let issues = validate(&profile, Some(&prepared), &[], &OkController)
+        let issues = validate(&profile, Some(&prepared), &[], Some(&OkController))
             .await
             .unwrap();
 

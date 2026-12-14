@@ -123,6 +123,7 @@ pub(crate) fn write_files(root: &Path, files: &[(&str, &[u8])]) {
 pub(crate) struct FakeController {
     status: Arc<Mutex<ServerStatus>>,
     log: Arc<Mutex<Vec<String>>>,
+    status_queries: Arc<Mutex<usize>>,
     /// A file `stop` writes, the way a mod saves data on shutdown.
     on_stop: Option<(PathBuf, Vec<u8>)>,
 }
@@ -133,6 +134,7 @@ impl FakeController {
         FakeController {
             status: Arc::new(Mutex::new(ServerStatus::Running)),
             log: Arc::new(Mutex::new(Vec::new())),
+            status_queries: Arc::new(Mutex::new(0)),
             on_stop: None,
         }
     }
@@ -156,6 +158,10 @@ impl FakeController {
         self.log.lock().unwrap().clone()
     }
 
+    pub(crate) fn status_queries(&self) -> usize {
+        *self.status_queries.lock().unwrap()
+    }
+
     pub(crate) fn status_value(&self) -> ServerStatus {
         *self.status.lock().unwrap()
     }
@@ -164,6 +170,7 @@ impl FakeController {
 #[async_trait::async_trait]
 impl ServerController for FakeController {
     async fn status(&self) -> Result<ServerStatus> {
+        *self.status_queries.lock().unwrap() += 1;
         Ok(*self.status.lock().unwrap())
     }
 

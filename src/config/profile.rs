@@ -1907,7 +1907,7 @@ timeout_ms = 30000
             archive: Some(PathBuf::from("/packs/server-pack.zip")),
             overlay_path: PathBuf::from("/srv/sb4/overlay"),
             controller: ControllerKind::Amp,
-            instance: Some("Stoneblock401".to_string()),
+            instance: Some("ModpackAlpha01".to_string()),
             command: None,
             secrets: None,
             api_base: None,

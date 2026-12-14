@@ -288,7 +288,7 @@ pub enum Command {
         #[arg(long, requires = "apply_staged")]
         allow_loader_change: bool,
         /// With --apply-staged: the server is already stopped and something
-        /// else starts it again; packctl neither stops nor starts it
+        /// else starts it again; packctl neither queries, stops nor starts it
         #[arg(long, requires = "apply_staged")]
         no_lifecycle: bool,
         /// With --apply-staged: print the result as JSON
@@ -299,6 +299,10 @@ pub enum Command {
     Rollback {
         #[arg(help = SERVER_HELP)]
         server: Option<String>,
+        /// The server is already stopped and something else starts it again;
+        /// packctl neither queries, stops nor starts it
+        #[arg(long)]
+        no_lifecycle: bool,
     },
     /// Check a server for common problems
     Doctor {
@@ -473,7 +477,10 @@ pub async fn run() -> Result<()> {
                 .await
             }
         },
-        Command::Rollback { server } => rollback::run(server.as_deref()).await,
+        Command::Rollback {
+            server,
+            no_lifecycle,
+        } => rollback::run(server.as_deref(), no_lifecycle).await,
         Command::Doctor { server } => doctor::run(server.as_deref()).await,
         Command::Validate { server } => validate::run(server.as_deref()).await,
         Command::Completions { shell } => completions::run(shell),
@@ -1045,7 +1052,10 @@ mod tests {
         // These fall back to .packctl.toml in the current directory.
         assert!(matches!(
             parse(&["packctl", "rollback"]),
-            Command::Rollback { server: None }
+            Command::Rollback {
+                server: None,
+                no_lifecycle: false
+            }
         ));
         assert!(matches!(
             parse(&["packctl", "status"]),
@@ -1060,10 +1070,21 @@ mod tests {
             Command::Validate { server: None }
         ));
 
-        let Command::Rollback { server } = parse(&["packctl", "rollback", "atm10"]) else {
+        let Command::Rollback { server, .. } = parse(&["packctl", "rollback", "atm10"]) else {
             panic!("expected the rollback command");
         };
         assert_eq!(server.as_deref(), Some("atm10"));
+    }
+
+    #[test]
+    fn rollback_parses_no_lifecycle() {
+        assert!(matches!(
+            parse(&["packctl", "rollback", "atm10", "--no-lifecycle"]),
+            Command::Rollback {
+                no_lifecycle: true,
+                ..
+            }
+        ));
     }
 
     #[test]

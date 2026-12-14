@@ -14,8 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applies exactly that plan later, after re-hashing the stage and re-planning
   against the live server, and changes nothing when the digest drifted (exit 4)
   or the plan is blocked (exit 5). `--no-lifecycle` leaves stopping and starting
-  the server to an external orchestrator; `--allow-loader-change` accepts a
-  loader upgrade; `--json` prints the result.
+  the server to an external orchestrator and never contacts the controller;
+  `--allow-loader-change` accepts a loader upgrade; `--json` prints the result.
+- **`rollback --no-lifecycle`** restores the latest snapshot without touching
+  the controller, for the same orchestrated setups.
 - **Stable `plan --json`** (`schema_version` 1): plan digest, current and
   target versions, artifact id and SHA-1/SHA-256, old and new loader,
   added/updated/removed/preserved files, version patches, warnings and

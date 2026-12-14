@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 
 use crate::config::profile::ServerProfile;
-use crate::controllers::{ServerController, ServerStatus};
+use crate::controllers::ServerController;
 use crate::core::adopt::{AdoptContext, AdoptOptions, AdoptReport, classify_server};
 use crate::core::detect::{Detection, MAX_CANDIDATES, live_jar_prints, pick, score};
 use crate::core::executor::UpdateExecutor;
@@ -449,9 +449,7 @@ pub struct ExecuteOptions {
     /// `packctl adopt atm10`), for the hint in a first-update refusal.
     /// Defaults to `packctl adopt`.
     pub adopt_command: Option<String>,
-    /// Someone else stops and starts the server (an orchestrator that also
-    /// takes its own backup): the server must already be stopped, and
-    /// packctl neither stops nor starts it.
+    /// The caller guarantees the server is stopped and restarts it; the controller is never used.
     pub no_lifecycle: bool,
 }
 
@@ -857,33 +855,21 @@ impl Updater {
             return Ok(self.prune_after_commit(outcome));
         }
 
-        if opts.no_lifecycle {
-            let status = self.controller.status().await?;
-            if status != ServerStatus::Stopped {
-                return Err(PackError::Blocked(format!(
-                    "--no-lifecycle needs the server stopped first, but it is {}; nothing was changed",
-                    if status == ServerStatus::Running {
-                        "running"
-                    } else {
-                        "in an unknown state"
-                    }
-                )));
-            }
-        }
+        let controller = (!opts.no_lifecycle).then(|| self.controller.as_ref());
 
         let issues = validate(
             &self.profile,
             Some(&prepared.prepared),
             &prepared.overlay_files,
-            self.controller.as_ref(),
+            controller,
         )
         .await?;
         if has_errors(&issues) {
             return Err(validation_error(&issues));
         }
 
-        if !opts.no_lifecycle {
-            self.controller.stop().await?;
+        if let Some(controller) = controller {
+            controller.stop().await?;
         }
 
         // The plan was built while the server ran. Mods save data on
@@ -920,7 +906,7 @@ impl Updater {
             &self.profile,
             Some(&prepared.prepared),
             &prepared.overlay_files,
-            self.controller.as_ref(),
+            controller,
         )
         .await
         .map_err(|error| snapshot_context(&snapshot, error))?;
@@ -928,8 +914,8 @@ impl Updater {
             return Err(snapshot_context(&snapshot, validation_error(&issues)));
         }
 
-        if !opts.no_lifecycle {
-            self.controller
+        if let Some(controller) = controller {
+            controller
                 .start()
                 .await
                 .map_err(|error| snapshot_context(&snapshot, error))?;

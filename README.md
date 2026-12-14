@@ -422,7 +422,7 @@ moves existing additions for you.
 <details><summary><b>How do I go back?</b></summary>
 
 `packctl rollback` stops the server, restores the files and state of the last change, and starts it again. Run it again
-to step back further.
+to step back further. If something else stops and starts the server, add `--no-lifecycle`.
 </details>
 
 <details><summary><b>Does it install Forge, NeoForge or Fabric?</b></summary>

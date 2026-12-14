@@ -365,7 +365,7 @@ mod tests {
     fn parse_status_output_reads_show_instance_info_field() {
         let running = "Instance ID        │ 10c567e9-d9b2-4436-a978-5189003dce8f\n\
                        Module             │ Minecraft\n\
-                       Instance Name      │ AlltheMods10Season301\n\
+                       Instance Name      │ ModpackBeta01\n\
                        Running            │ Yes\n\
                        Runs in Container  │ Yes";
         let stopped = "Instance Name      │ Minecraft01\n\

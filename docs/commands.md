@@ -405,8 +405,9 @@ packctl update --apply-staged <plan_digest> --no-lifecycle --json   # server sto
 It re-hashes the staged files and plans again against the live server; when the digest differs (a live file, the
 overlay, `.packctlignore`, `state.json` or the profile changed) it changes nothing and exits 4. A plan with
 `blocked_reasons` exits 5 unless `--force-sync` (for `force_sync_required` and `first_update_unmanaged`) or
-`--allow-loader-change` (for `loader_upgrade_required`) is given. With `--no-lifecycle` the server must already be
-stopped, and packctl neither stops nor starts it. After a committed update, snapshots beyond `max_snapshots` are
+`--allow-loader-change` (for `loader_upgrade_required`) is given. With `--no-lifecycle` you guarantee the server is
+already stopped: packctl neither queries, stops nor starts it, so an AMP instance can stay up while only Minecraft is
+stopped. After a committed update, snapshots beyond `max_snapshots` are
 pruned. Exit codes: 0 done, 1 failure, 2 bad input or refusal, 3 validation failed, 4 drift, 5 blocked.
 
 Without a terminal, `update` refuses to run unless `-n` is given. It refuses a
@@ -435,7 +436,7 @@ Options:
       --force-sync             Apply the plan even when it deletes or overwrites files packctl never installed, or writes overlay files over live files that changed outside packctl
       --apply-staged <DIGEST>  Apply the plan 'packctl plan --stage-only' kept under this digest, without prompting; refused when the server changed since
       --allow-loader-change    With --apply-staged: apply even when the target needs another or a newer mod loader than the server runs
-      --no-lifecycle           With --apply-staged: the server is already stopped and something else starts it again; packctl neither stops nor starts it
+      --no-lifecycle           With --apply-staged: the server is already stopped and something else starts it again; packctl neither queries, stops nor starts it
   -j, --json                   With --apply-staged: print the result as JSON
   -h, --help                   Print help
 ```
@@ -445,7 +446,8 @@ Options:
 Restores the newest snapshot: stops the server, puts back the files the last
 change touched (and removes the ones it added), restores `state.json`, the
 overlay files and `.packctlignore` that adopt wrote, and starts the server.
-Running it again steps back one more change.
+Running it again steps back one more change. With `--no-lifecycle` you guarantee the server is already stopped:
+packctl neither queries, stops nor starts it, and only restores the snapshot.
 
 ```console
 $ packctl rollback
@@ -457,13 +459,14 @@ Snapshot: /tmp/packctl-demo/server/.packctl/snapshots/2026-11-18T18-05-24Z-1
 $ packctl rollback --help
 Roll back to the previous successful version
 
-Usage: packctl rollback [SERVER]
+Usage: packctl rollback [OPTIONS] [SERVER]
 
 Arguments:
   [SERVER]  Server profile name (default: .packctl.toml in the current directory)
 
 Options:
-  -h, --help  Print help
+      --no-lifecycle  The server is already stopped and something else starts it again; packctl neither queries, stops nor starts it
+  -h, --help          Print help
 ```
 
 ## doctor

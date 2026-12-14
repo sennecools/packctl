@@ -137,7 +137,7 @@ async fn print_server_section(
     updater: &Updater,
     summary: &str,
 ) -> Result<()> {
-    let issues = validate(profile, None, &[], updater.controller.as_ref()).await?;
+    let issues = validate(profile, None, &[], Some(updater.controller.as_ref())).await?;
     let errors: Vec<String> = issues
         .iter()
         .filter(|issue| issue.severity == Severity::Error)
