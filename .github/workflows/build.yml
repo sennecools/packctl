@@ -38,7 +38,7 @@ jobs:
       PACKCTL_BUILD_TARGET: ${{ matrix.target }}
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
@@ -89,7 +89,7 @@ jobs:
           PACKCTL_DOWNLOAD_BASE="file://$release" sh install.sh ci-build "$RUNNER_TEMP/bin"
           "$RUNNER_TEMP/bin/packctl" --version
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: packctl-${{ matrix.target }}
           path: dist/packctl-${{ matrix.target }}.tar.gz
